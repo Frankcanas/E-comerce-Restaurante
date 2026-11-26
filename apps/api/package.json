@@ -1,0 +1,48 @@
+{
+  "name": "@gastro-qr/api",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "node scripts/dev.mjs",
+    "start": "node dist/main.js",
+    "db:local:generate": "prisma generate --schema=prisma/schema.local.prisma",
+    "db:local:push": "prisma db push --schema=prisma/schema.local.prisma --accept-data-loss && npm run db:local:generate",
+    "db:pg:generate": "prisma generate --schema=prisma/schema.prisma",
+    "db:pg:push": "prisma db push --schema=prisma/schema.prisma && npm run db:pg:generate",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@gastro-qr/shared": "*",
+    "@nestjs/common": "^12.6.2",
+    "@nestjs/core": "^12.6.2",
+    "@nestjs/platform-express": "^12.6.2",
+    "@nestjs/platform-socket.io": "^12.6.2",
+    "@nestjs/websockets": "^12.6.2",
+    "@prisma/client": "6.19.3",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bcryptjs": "^3.0.3",
+    "bullmq": "^6.7.10",
+    "cookie-parser": "^1.4.7",
+    "helmet": "^8.3.0",
+    "ioredis": "^6.1.0",
+    "jsonwebtoken": "^9.0.3",
+    "qrcode": "^1.5.4",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1",
+    "socket.io": "^4.8.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.8",
+    "@types/express": "^5.0.0",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "prisma": "6.19.3",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}
