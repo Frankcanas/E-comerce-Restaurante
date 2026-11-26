@@ -1,0 +1,22 @@
+{
+  "name": "gastro-qr-3d-platform",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:shared": "npm run build -w @gastro-qr/shared",
+    "build:api": "npm run build -w @gastro-qr/api",
+    "build:web": "npm run build -w @gastro-qr/web",
+    "build": "npm run build:shared && npm run build:api && npm run build:web",
+    "dev:api": "npm run dev -w @gastro-qr/api",
+    "dev:web": "npm run dev -w @gastro-qr/web",
+    "test:shared": "npm test -w @gastro-qr/shared",
+    "test:api": "npm test -w @gastro-qr/api",
+    "test": "npm run test:shared && npm run test:api",
+    "db:local:push": "npm run db:local:push -w @gastro-qr/api",
+    "db:seed": "npm run db:seed -w @gastro-qr/api"
+  }
+}
