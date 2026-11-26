@@ -278,17 +278,35 @@ test('flujo E2E completo: auth RBAC, QR doble candado, carrito optimista, ronda 
   assert.ok(allQrs.data.salonEntryQr.pngDataUrl.startsWith('data:image/png;base64,'));
   assert.ok(allQrs.data.tables.length >= 10);
 
-  // 14. Verificar entrada directa de cliente SIN PIN/registro y login unificado fran@*.com (1234)
-  const guestDirect = await apiJson('/api/sessions/guest-enter', {
+  // 14. Verificar bloqueo por PIN obligatorio al escanear QR sin PIN y login unificado fran@*.com (1234)
+  const guestWithoutPin = await apiJson('/api/sessions/guest-enter', {
     method: 'POST',
     body: JSON.stringify({
       codeToken: 'mesa-03-salon',
-      alias: 'Mesa M3',
+      alias: 'Carlos',
     }),
   });
-  assert.equal(guestDirect.status, 201);
-  assert.equal(guestDirect.data.validated, true);
-  assert.ok(guestDirect.data.guestToken);
+  assert.equal(guestWithoutPin.status, 201);
+  assert.equal(guestWithoutPin.data.validated, false);
+  assert.equal(guestWithoutPin.data.pendingReceptionApproval, true);
+  assert.ok(guestWithoutPin.data.sessionId);
+
+  const pendingSess = await prisma.tableSession.findUnique({
+    where: { id: guestWithoutPin.data.sessionId },
+  });
+  assert.ok(pendingSess?.visitPin);
+
+  const guestWithPin = await apiJson('/api/sessions/guest-enter', {
+    method: 'POST',
+    body: JSON.stringify({
+      codeToken: 'mesa-03-salon',
+      visitPin: pendingSess.visitPin,
+      alias: 'Carlos',
+    }),
+  });
+  assert.equal(guestWithPin.status, 201);
+  assert.equal(guestWithPin.data.validated, true);
+  assert.ok(guestWithPin.data.guestToken);
 
   for (const email of ['fran@mesero.com', 'fran@recepcion.com', 'fran@cocina.com']) {
     const franRes = await apiJson('/api/auth/login', {
@@ -307,6 +325,6 @@ test('flujo E2E completo: auth RBAC, QR doble candado, carrito optimista, ronda 
   assert.equal(wompiCfgRes.data.webhookPath, '/api/payments/webhooks/wompi');
 
   // Limpiar sesión de prueba en tbl_03
-  await prisma.tableSession.delete({ where: { id: guestDirect.data.sessionId } });
+  await prisma.tableSession.delete({ where: { id: guestWithPin.data.sessionId } });
   await prisma.table.update({ where: { id: 'tbl_03' }, data: { status: 'AVAILABLE' } });
 });

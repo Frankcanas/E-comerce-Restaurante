@@ -13,7 +13,7 @@ import {
   Utensils,
 } from 'lucide-react';
 import { formatCop, SOCKET_EVENTS } from '@gastro-qr/shared';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, formatAssistanceLabel, type AssistanceAlertItem } from '@/lib/api';
 import { useSocketRoom } from '@/lib/useSocketRoom';
 
 export interface WaiterQueueData {
@@ -33,6 +33,7 @@ export interface WaiterQueueData {
     table: { number: string; zone: string };
     payments: Array<{ method: string; amountCop: number; tipCop: number }>;
   }>;
+  assistanceRequests?: AssistanceAlertItem[];
 }
 
 export function WaiterBoard({
@@ -51,9 +52,6 @@ export function WaiterBoard({
   embedded?: boolean;
 }) {
   const [queue, setQueue] = useState<WaiterQueueData | null>(null);
-  const [alerts, setAlerts] = useState<
-    Array<{ tableNumber: string; type: string; alias: string; createdAt: string }>
-  >([]);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const loadQueue = useCallback(async () => {
@@ -80,26 +78,32 @@ export function WaiterBoard({
   useEffect(() => {
     if (!socket) return;
     const reload = () => void loadQueue();
-    const onAssist = (p: {
-      tableNumber: string;
-      type: string;
-      alias: string;
-      createdAt: string;
-    }) => {
-      setAlerts((prev) => [p, ...prev.slice(0, 8)]);
-    };
 
     socket.on(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, reload);
     socket.on(SOCKET_EVENTS.TABLE_STATUS_CHANGED, reload);
     socket.on(SOCKET_EVENTS.PAYMENT_UPDATED, reload);
-    socket.on(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, onAssist);
+    socket.on(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, reload);
     return () => {
       socket.off(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, reload);
       socket.off(SOCKET_EVENTS.TABLE_STATUS_CHANGED, reload);
       socket.off(SOCKET_EVENTS.PAYMENT_UPDATED, reload);
-      socket.off(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, onAssist);
+      socket.off(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, reload);
     };
   }, [socket, loadQueue]);
+
+  const resolveAlert = async (id: string) => {
+    try {
+      await apiFetch(`/api/kds/assistance/${id}/resolve`, {
+        method: 'POST',
+        staffToken: token,
+      });
+      await loadQueue();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo marcar como atendido');
+    }
+  };
+
+  const alerts = queue?.assistanceRequests ?? [];
 
   const markDelivered = async (id: string) => {
     try {
@@ -180,19 +184,20 @@ export function WaiterBoard({
         {alerts.length > 0 && (
           <section className="space-y-2">
             <h3 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#B45309]">
-              <BellRing className="h-4 w-4" /> Llamados en Mesa
+              <BellRing className="h-4 w-4" /> Llamados en Mesa ({alerts.length})
             </h3>
-            {alerts.map((a, idx) => (
+            {alerts.map((a) => (
               <div
-                key={idx}
+                key={a.id}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-300 bg-[#FEF3C7] p-3.5 text-xs shadow-sm"
               >
                 <span className="text-[#78350F]">
-                  <strong>Mesa {a.tableNumber}</strong> ({a.alias}): {a.type}
+                  <strong>Mesa {a.tableNumber}</strong> ({a.alias}):{' '}
+                  {formatAssistanceLabel(a.type)}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setAlerts((prev) => prev.filter((_, i) => i !== idx))}
+                  onClick={() => void resolveAlert(a.id)}
                   className="min-h-[40px] touch-manipulation rounded-full bg-[#B45309] px-4 py-1.5 font-bold text-white"
                 >
                   Atendido

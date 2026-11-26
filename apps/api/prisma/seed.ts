@@ -27,7 +27,7 @@ async function main() {
 
   const branch = await prisma.branch.upsert({
     where: { id: 'branch_zona_g' },
-    update: { requireSessionPin: false },
+    update: { requireSessionPin: true },
     create: {
       id: 'branch_zona_g',
       restaurantId: restaurant.id,
@@ -35,7 +35,7 @@ async function main() {
       address: 'Calle 69A # 5-42, Bogotá D.C.',
       phone: '+57 310 555 0199',
       city: 'Bogotá',
-      requireSessionPin: false,
+      requireSessionPin: true,
       reservationWindowMin: 60,
       reservationGraceMin: 15,
     },
@@ -433,7 +433,7 @@ async function main() {
     },
   });
 
-  // Asegurar sesión activa de demostración en Mesa M1 sin bloqueo de PIN
+  // Asegurar sesión activa de demostración en Mesa M1 protegida por PIN (1234)
   const existingM1 = await prisma.tableSession.findUnique({ where: { id: 'sess_demo_m1' } });
   if (!existingM1) {
     const activeSession = await prisma.tableSession.create({
@@ -444,7 +444,7 @@ async function main() {
         tableId: 'tbl_01',
         sessionLabel: 'Principal',
         visitPin: '1234',
-        requirePinApproval: false,
+        requirePinApproval: true,
         pinApproved: true,
         status: 'OPEN',
         openedByUserId: 'usr_fran_reception',
@@ -510,7 +510,7 @@ async function main() {
 
   await prisma.tableSession.updateMany({
     where: { branchId: branch.id, status: { in: ['OPEN', 'PAYMENT_PENDING'] } },
-    data: { requirePinApproval: false, pinApproved: true },
+    data: { requirePinApproval: true },
   });
 
   console.log('Seed actualizado con éxito: 14 platos con fotos únicas + usuarios fran@*.com (1234)');

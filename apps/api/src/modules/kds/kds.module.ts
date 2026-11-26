@@ -129,7 +129,7 @@ export class KdsService {
   }
 
   async getWaiterQueue(restaurantId: string, branchId: string) {
-    const [readyItems, cleaningTables, paymentPendingTables] = await Promise.all([
+    const [readyItems, cleaningTables, paymentPendingTables, assistanceRequests] = await Promise.all([
       this.prisma.orderItem.findMany({
         where: {
           tableSession: { restaurantId, branchId, status: { in: ['OPEN', 'PAYMENT_PENDING'] } },
@@ -146,6 +146,7 @@ export class KdsService {
         where: { restaurantId, branchId, status: 'PAYMENT_PENDING' },
         include: { table: true, payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
       }),
+      this.cache.listAssistanceRequests(restaurantId, branchId),
     ]);
 
     return {
@@ -161,6 +162,7 @@ export class KdsService {
       })),
       cleaningTables,
       paymentPendingTables,
+      assistanceRequests,
     };
   }
 
@@ -182,6 +184,7 @@ export class KdsService {
     });
 
     const payload = {
+      id: `ast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       sessionId: guest.sessionId,
       tableId: guest.tableId,
       tableNumber: session?.table.number ?? 'Mesa',
@@ -190,8 +193,15 @@ export class KdsService {
       alias: guest.alias,
       createdAt: new Date().toISOString(),
     };
+    await this.cache.addAssistanceRequest(guest.restaurantId, guest.branchId, payload);
     this.realtime.emitAssistance(guest.restaurantId, guest.branchId, payload);
     return { ok: true, ...payload };
+  }
+
+  async resolveAssistance(staff: StaffJwtPayload, requestId: string) {
+    await this.cache.resolveAssistanceRequest(staff.restaurantId, staff.branchId, requestId);
+    this.realtime.emitAssistance(staff.restaurantId, staff.branchId, { resolvedId: requestId });
+    return { ok: true, resolvedId: requestId };
   }
 }
 
@@ -232,6 +242,13 @@ export class KdsController {
     const parsed = assistanceRequestSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
     return this.kdsService.requestAssistance(guest, parsed.data.type);
+  }
+
+  @Post('assistance/:id/resolve')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'WAITER', 'RECEPTION')
+  resolveAssistance(@CurrentStaff() staff: StaffJwtPayload, @Param('id') id: string) {
+    return this.kdsService.resolveAssistance(staff, id);
   }
 }
 

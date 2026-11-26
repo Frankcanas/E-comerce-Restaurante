@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, ChefHat, CreditCard, Flame, Utensils } from 'lucide-react';
 import type { UserRole } from '@gastro-qr/shared';
@@ -36,9 +36,13 @@ export function StaffLoginGate({
   title: string;
   children: (ctx: { user: StaffUser; token: string; logout: () => void }) => React.ReactNode;
 }) {
-  const [auth, setAuth] = useState<{ token: string; user: StaffUser } | null>(() =>
-    getStoredStaffAuth(),
-  );
+  const [auth, setAuth] = useState<{ token: string; user: StaffUser } | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    setAuth(getStoredStaffAuth());
+    setHydrated(true);
+  }, []);
   const [email, setEmail] = useState('fran@recepcion.com');
   const [password, setPassword] = useState('1234');
   const [error, setError] = useState<string | null>(null);
@@ -71,6 +75,14 @@ export function StaffLoginGate({
     saveStoredStaffAuth(null);
     setAuth(null);
   };
+
+  if (!hydrated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F4EFEA] p-4 text-xs font-semibold text-[#6B5E53]">
+        Cargando panel del restaurante...
+      </div>
+    );
+  }
 
   if (auth && allowedRoles.includes(auth.user.role)) {
     return <>{children({ user: auth.user, token: auth.token, logout })}</>;

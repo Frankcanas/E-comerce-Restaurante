@@ -1,4 +1,23 @@
-import type { UserRole } from '@gastro-qr/shared';
+import type { AssistanceType, UserRole } from '@gastro-qr/shared';
+
+export interface AssistanceAlertItem {
+  id: string;
+  tableNumber: string;
+  zone?: string;
+  type: string;
+  alias: string;
+  createdAt: string;
+}
+
+export const ASSISTANCE_TYPE_LABELS: Record<AssistanceType, string> = {
+  CALL_WAITER: 'Llama al mesero',
+  CUTLERY_NAPKINS: 'Solicita cubiertos / servilletas',
+  CLEAN_TABLE: 'Solicita recoger platos',
+};
+
+export function formatAssistanceLabel(type: string): string {
+  return ASSISTANCE_TYPE_LABELS[type as AssistanceType] ?? type;
+}
 
 export function getApiUrl(): string {
   // En navegador usamos rutas relativas (/api/...) para que Next.js haga proxy mismo-origen al backend
@@ -13,6 +32,9 @@ export function getWsUrl(): string {
   if (typeof window !== 'undefined') {
     const host = window.location.hostname;
     if (host && host !== 'localhost' && host !== '127.0.0.1' && envUrl.includes('localhost')) {
+      if (host.endsWith('.devtunnels.ms') && host.includes('-3000.')) {
+        return `${window.location.protocol}//${host.replace('-3000.', '-4000.')}`;
+      }
       return `${window.location.protocol}//${host}:4000`;
     }
   }

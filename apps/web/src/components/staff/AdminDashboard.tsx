@@ -262,7 +262,16 @@ export function AdminDashboard({
   const fetchAllQrs = useCallback(
     async (customBase?: string) => {
       try {
-        const qs = customBase ? `?baseUrl=${encodeURIComponent(customBase)}` : '';
+        let effectiveBase = customBase?.trim();
+        if (!effectiveBase && typeof window !== 'undefined') {
+          const host = window.location.hostname;
+          const isLocalOrLan =
+            host === 'localhost' || host === '127.0.0.1' || /^(\d+\.){3}\d+$/.test(host);
+          if (!isLocalOrLan) {
+            effectiveBase = window.location.origin;
+          }
+        }
+        const qs = effectiveBase ? `?baseUrl=${encodeURIComponent(effectiveBase)}` : '';
         const res = await apiFetch<NonNullable<typeof allQrs>>(`/api/tables/qrs/all${qs}`, {
           staffToken: token,
         });
@@ -326,8 +335,9 @@ export function AdminDashboard({
 
   const fetchQr = async (tableId: string) => {
     try {
+      const qs = qrBaseUrl ? `?baseUrl=${encodeURIComponent(qrBaseUrl)}` : '';
       const qr = await apiFetch<{ number: string; url: string; pngDataUrl: string }>(
-        `/api/tables/${tableId}/qr`,
+        `/api/tables/${tableId}/qr${qs}`,
         { staffToken: token },
       );
       setQrPreview(qr);
@@ -474,6 +484,21 @@ export function AdminDashboard({
         {errMsg && (
           <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800">
             {errMsg}
+          </div>
+        )}
+
+        {tab === 'QRS' && !allQrs && (
+          <div className="rounded-3xl border border-[#E5DDD2] bg-white p-6 text-center text-xs shadow-sm">
+            <p className="font-semibold text-[#6B5E53]">
+              Generando códigos QR de las mesas...
+            </p>
+            <button
+              type="button"
+              onClick={() => void fetchAllQrs(qrBaseUrl || undefined)}
+              className="mt-3 min-h-[40px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-2 font-bold text-white"
+            >
+              Reintentar generación de QRs
+            </button>
           </div>
         )}
 

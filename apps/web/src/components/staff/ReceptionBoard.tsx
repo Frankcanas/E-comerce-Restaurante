@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRightLeft,
+  BellRing,
   Calendar,
   Check,
   CreditCard,
@@ -18,7 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatCop, SOCKET_EVENTS, TABLE_STATUSES, type TableStatus } from '@gastro-qr/shared';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, formatAssistanceLabel, type AssistanceAlertItem } from '@/lib/api';
 import { useSocketRoom } from '@/lib/useSocketRoom';
 import { ThermalReceiptModal } from '@/components/ThermalReceiptModal';
 import type { SalonTable3D } from '@/components/Salon3DViewer';
@@ -99,6 +100,7 @@ export function ReceptionBoard({
 }) {
   const [tables, setTables] = useState<StaffTable[]>([]);
   const [reservations, setReservations] = useState<ReservationRow[]>([]);
+  const [assistanceAlerts, setAssistanceAlerts] = useState<AssistanceAlertItem[]>([]);
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
   const [show3D, setShow3D] = useState(false);
 
@@ -123,12 +125,16 @@ export function ReceptionBoard({
 
   const loadData = useCallback(async () => {
     try {
-      const [tRes, rRes] = await Promise.all([
+      const [tRes, rRes, qRes] = await Promise.all([
         apiFetch<StaffTable[]>('/api/tables', { staffToken: token }),
         apiFetch<ReservationRow[]>('/api/tables/reservations', { staffToken: token }),
+        apiFetch<{
+          assistanceRequests?: AssistanceAlertItem[];
+        }>('/api/kds/waiter-queue', { staffToken: token }),
       ]);
       setTables(tRes);
       setReservations(rRes);
+      setAssistanceAlerts(qRes.assistanceRequests ?? []);
       setErrMsg(null);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Error cargando mesas y reservas');
@@ -175,13 +181,27 @@ export function ReceptionBoard({
     socket.on(SOCKET_EVENTS.ORDER_ROUND_CREATED, refreshAll);
     socket.on(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, refreshAll);
     socket.on(SOCKET_EVENTS.PAYMENT_UPDATED, refreshAll);
+    socket.on(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, refreshAll);
     return () => {
       socket.off(SOCKET_EVENTS.TABLE_STATUS_CHANGED, refreshAll);
       socket.off(SOCKET_EVENTS.ORDER_ROUND_CREATED, refreshAll);
       socket.off(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, refreshAll);
       socket.off(SOCKET_EVENTS.PAYMENT_UPDATED, refreshAll);
+      socket.off(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, refreshAll);
     };
   }, [socket, refreshAll]);
+
+  const resolveAssistanceAlert = async (id: string) => {
+    try {
+      await apiFetch(`/api/kds/assistance/${id}/resolve`, {
+        method: 'POST',
+        staffToken: token,
+      });
+      await loadData();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo marcar el llamado como atendido');
+    }
+  };
 
   const openSession = async (tableId: string, allowSplitSession = false) => {
     try {
@@ -196,7 +216,7 @@ export function ReceptionBoard({
           }),
         },
       );
-      setMsg('Mesa habilitada correctamente (sin PIN obligatorio).');
+      setMsg(`Mesa habilitada. PIN de acceso para el cliente: ${res.visitPin}`);
       await loadData();
       await loadSessionDetail(res.id);
     } catch (err) {
@@ -215,6 +235,38 @@ export function ReceptionBoard({
       await loadSessionDetail(sessionId);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Error aprobando sesión');
+    }
+  };
+
+  const rejectPending = async (sessionId: string) => {
+    try {
+      await apiFetch(`/api/sessions/staff/${sessionId}/reject-pending`, {
+        method: 'POST',
+        staffToken: token,
+      });
+      setMsg('Solicitud rechazada y mesa liberada.');
+      setActiveSession(null);
+      await loadData();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo liberar la mesa');
+    }
+  };
+
+  const regeneratePin = async (sessionId: string) => {
+    try {
+      const res = await apiFetch<{ visitPin: string }>(
+        `/api/sessions/staff/${sessionId}/reset-pin`,
+        {
+          method: 'POST',
+          staffToken: token,
+          body: JSON.stringify({ regenerate: true }),
+        },
+      );
+      setMsg(`Nuevo PIN generado para la mesa: ${res.visitPin}`);
+      await loadData();
+      await loadSessionDetail(sessionId);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo regenerar el PIN');
     }
   };
 
@@ -396,6 +448,34 @@ export function ReceptionBoard({
           </div>
         )}
 
+        {assistanceAlerts.length > 0 && (
+          <div className="space-y-2 rounded-3xl border border-amber-300 bg-[#FEF3C7] p-4 shadow-sm">
+            <h3 className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-[#B45309]">
+              <BellRing className="h-4 w-4" /> Llamados y Solicitudes en Mesa ({assistanceAlerts.length})
+            </h3>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {assistanceAlerts.map((a) => (
+                <div
+                  key={a.id}
+                  className="flex items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-white px-3.5 py-2.5 text-xs"
+                >
+                  <span className="text-[#78350F]">
+                    <strong>Mesa {a.tableNumber}</strong> ({a.alias}):{' '}
+                    {formatAssistanceLabel(a.type)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void resolveAssistanceAlert(a.id)}
+                    className="min-h-[36px] touch-manipulation rounded-full bg-[#B45309] px-3.5 py-1 font-bold text-white"
+                  >
+                    Atendido
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {show3D && (
           <Salon3DViewer
             tables={tables}
@@ -486,9 +566,13 @@ export function ReceptionBoard({
                               {formatCop(s.balanceCop)}
                             </span>
                           </div>
-                          {!s.pinApproved && (
+                          {!s.pinApproved ? (
                             <span className="text-[10px] font-bold text-[#A63A14]">
-                              ● Requiere aprobación (PIN {s.visitPin})
+                              ● Pendiente aprobación · PIN: {s.visitPin}
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[10px] font-bold text-[#6B5E53]">
+                              PIN mesa: {s.visitPin}
                             </span>
                           )}
                         </button>
@@ -635,11 +719,18 @@ export function ReceptionBoard({
                     <h3 className="font-display text-2xl font-bold">
                       Folio · Mesa {activeSession.table.number}
                     </h3>
-                    {!activeSession.pinApproved && (
-                      <p className="mt-0.5 flex items-center gap-1.5 font-mono text-xs font-bold text-[#A63A14]">
-                        <KeyRound className="h-3.5 w-3.5" /> PIN opcional: {activeSession.visitPin}
-                      </p>
-                    )}
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FAF6F0] border border-[#E5DDD2] px-2.5 py-0.5 font-mono text-xs font-bold text-[#A63A14]">
+                        <KeyRound className="h-3.5 w-3.5" /> PIN mesa: {activeSession.visitPin}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void regeneratePin(activeSession.id)}
+                        className="text-[11px] font-semibold text-[#6B5E53] underline hover:text-[#1C1612]"
+                      >
+                        Nuevo PIN
+                      </button>
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -651,13 +742,24 @@ export function ReceptionBoard({
                 </div>
 
                 {!activeSession.pinApproved && (
-                  <button
-                    type="button"
-                    onClick={() => void approvePending(activeSession.id)}
-                    className="inline-flex min-h-[44px] w-full touch-manipulation items-center justify-center gap-1 rounded-full bg-[#D97706] py-2.5 text-xs font-extrabold text-white"
-                  >
-                    <Check className="h-4 w-4" /> Aprobar Apertura de Mesa
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void approvePending(activeSession.id)}
+                      className="inline-flex min-h-[44px] flex-1 touch-manipulation items-center justify-center gap-1 rounded-full bg-[#D97706] px-4 py-2.5 text-xs font-extrabold text-white"
+                    >
+                      <Check className="h-4 w-4" /> Aprobar Apertura
+                    </button>
+                    {activeSession.items.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void rejectPending(activeSession.id)}
+                        className="inline-flex min-h-[44px] touch-manipulation items-center justify-center rounded-full border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700"
+                      >
+                        Rechazar / Liberar
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 <div className="flex gap-2 text-xs">

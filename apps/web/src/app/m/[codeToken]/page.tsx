@@ -3,13 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import dynamic from 'next/dynamic';
 import {
   BellRing,
   CheckCircle2,
   Clock,
   CreditCard,
   Flame,
+  KeyRound,
+  Lock,
   Minus,
   Plus,
   Receipt,
@@ -41,9 +42,6 @@ import {
 import { useSocketRoom } from '@/lib/useSocketRoom';
 import { resolveDishImage } from '@/lib/dishImages';
 import { ThermalReceiptModal } from '@/components/ThermalReceiptModal';
-import type { SalonTable3D } from '@/components/Salon3DViewer';
-
-const Salon3DViewer = dynamic(() => import('@/components/Salon3DViewer'), { ssr: false });
 
 interface MenuItemView {
   id: string;
@@ -220,6 +218,13 @@ export default function GuestQrPage() {
     restaurant: { id: string; name: string; defaultTaxIncluded: boolean };
     branch: { id: string; name: string; requireSessionPin: boolean };
     table: { id: string; number: string; zone: string; capacity: number; status: string };
+    activeSessions?: Array<{
+      id: string;
+      sessionLabel: string;
+      status: string;
+      requirePinApproval: boolean;
+      pinApproved: boolean;
+    }>;
   } | null>(null);
 
   const [guestAuth, setGuestAuth] = useState<{
@@ -229,11 +234,21 @@ export default function GuestQrPage() {
   } | null>(null);
   const authPromiseRef = useRef<Promise<typeof guestAuth> | null>(null);
 
-  const [guestAlias, setGuestAlias] = useState('Mesa');
+  const [guestAlias, setGuestAlias] = useState('');
+  const [visitPinInput, setVisitPinInput] = useState('');
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pendingClaim, setPendingClaim] = useState<{
+    sessionId: string;
+    claimSecret: string;
+    message: string;
+  } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [assistBusy, setAssistBusy] = useState<AssistanceType | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'MENU' | 'SALON' | 'ACCOUNT'>('MENU');
+  const [activeTab, setActiveTab] = useState<'MENU' | 'ACCOUNT'>('MENU');
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
   const [items, setItems] = useState<MenuItemView[]>([]);
   const [promotions, setPromotions] = useState<Array<{ id: string; name: string }>>([]);
@@ -250,7 +265,6 @@ export default function GuestQrPage() {
   const [itemNotes, setItemNotes] = useState('');
 
   const [sessionSummary, setSessionSummary] = useState<SessionSummary | null>(null);
-  const [salonTables, setSalonTables] = useState<SalonTable3D[]>([]);
   const [toast, setToast] = useState<string | null>(null);
 
   const [couponCode, setCouponCode] = useState('');
@@ -331,31 +345,6 @@ export default function GuestQrPage() {
           saveStoredGuestAuth(codeToken, null);
         }
       }
-
-      const res = await apiFetch<{
-        validated: boolean;
-        guestToken?: string;
-        sessionId: string;
-        alias?: string;
-      }>('/api/sessions/guest-enter', {
-        method: 'POST',
-        body: JSON.stringify({
-          codeToken,
-          alias: guestAlias.trim() || `Mesa`,
-        }),
-      });
-
-      if (res.validated && res.guestToken) {
-        const next = {
-          guestToken: res.guestToken,
-          sessionId: res.sessionId,
-          alias: res.alias || 'Mesa',
-        };
-        saveStoredGuestAuth(codeToken, next);
-        setGuestAuth(next);
-        setGuestAlias(next.alias);
-        return next;
-      }
       return null;
     })();
 
@@ -365,15 +354,15 @@ export default function GuestQrPage() {
     } finally {
       authPromiseRef.current = null;
     }
-  }, [codeToken, guestAuth, guestAlias]);
+  }, [codeToken, guestAuth]);
 
   const loadInitial = useCallback(async () => {
+    setCheckingSession(true);
     try {
       setLoadError(null);
       const info = await apiFetch<typeof resolved>(`/api/sessions/resolve-qr/${codeToken}`);
       setResolved(info);
       if (info) {
-        setGuestAlias((prev) => (prev === 'Mesa' ? `Mesa ${info.table.number}` : prev));
         const menuRes = await apiFetch<{
           categories: Array<{ id: string; name: string }>;
           items: MenuItemView[];
@@ -393,8 +382,160 @@ export default function GuestQrPage() {
           ? err.message
           : 'No pudimos conectar con el restaurante. Verifica tu conexión.',
       );
+    } finally {
+      setCheckingSession(false);
     }
   }, [codeToken, ensureGuestSession, loadSessionAndCart]);
+
+  const handleGuestPinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanAlias = guestAlias.trim();
+    const cleanPin = visitPinInput.trim();
+    if (!cleanAlias) {
+      setPinError('Ingresa tu nombre para identificarte en la mesa.');
+      return;
+    }
+    if (!/^\d{4}$/.test(cleanPin)) {
+      setPinError('Ingresa el PIN de 4 dígitos entregado en tu mesa.');
+      return;
+    }
+
+    setPinSubmitting(true);
+    setPinError(null);
+    try {
+      const res = await apiFetch<{
+        validated: boolean;
+        guestToken?: string;
+        sessionId: string;
+        alias?: string;
+        message?: string;
+      }>('/api/sessions/guest-enter', {
+        method: 'POST',
+        body: JSON.stringify({
+          codeToken,
+          visitPin: cleanPin,
+          alias: cleanAlias,
+          sessionId: pendingClaim?.sessionId,
+        }),
+      });
+
+      if (res.validated && res.guestToken) {
+        const next = {
+          guestToken: res.guestToken,
+          sessionId: res.sessionId,
+          alias: res.alias || cleanAlias,
+        };
+        saveStoredGuestAuth(codeToken, next);
+        setGuestAuth(next);
+        setGuestAlias(next.alias);
+        setPendingClaim(null);
+        await loadSessionAndCart(next.guestToken);
+        showToast(`¡Bienvenido, ${next.alias}!`);
+      } else {
+        setPinError(res.message || 'PIN incorrecto. Verifica con el mesero o Recepción.');
+      }
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'PIN de mesa incorrecto.');
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  const handleRequestPinApproval = async () => {
+    const cleanAlias = guestAlias.trim();
+    if (!cleanAlias) {
+      setPinError('Primero escribe tu nombre para enviar la solicitud a Recepción.');
+      return;
+    }
+    setPinSubmitting(true);
+    setPinError(null);
+    try {
+      const res = await apiFetch<{
+        validated: boolean;
+        pendingReceptionApproval?: boolean;
+        requiresPin?: boolean;
+        guestToken?: string;
+        sessionId: string;
+        claimSecret?: string;
+        alias?: string;
+        message?: string;
+      }>('/api/sessions/guest-enter', {
+        method: 'POST',
+        body: JSON.stringify({
+          codeToken,
+          alias: cleanAlias,
+        }),
+      });
+
+      if (res.validated && res.guestToken) {
+        const next = {
+          guestToken: res.guestToken,
+          sessionId: res.sessionId,
+          alias: res.alias || cleanAlias,
+        };
+        saveStoredGuestAuth(codeToken, next);
+        setGuestAuth(next);
+        setGuestAlias(next.alias);
+        await loadSessionAndCart(next.guestToken);
+      } else if (res.pendingReceptionApproval && res.claimSecret) {
+        setPendingClaim({
+          sessionId: res.sessionId,
+          claimSecret: res.claimSecret,
+          message:
+            res.message ||
+            'Solicitud enviada a Recepción. Pide el PIN de 4 dígitos al mesero o espera aprobación.',
+        });
+        const refreshed = await apiFetch<typeof resolved>(`/api/sessions/resolve-qr/${codeToken}`);
+        setResolved(refreshed);
+      } else {
+        setPinError(
+          res.message ||
+            'Esta mesa ya está abierta. Pide el PIN de 4 dígitos al mesero o en Recepción.',
+        );
+      }
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'No se pudo solicitar el PIN.');
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingClaim || guestAuth) return;
+    const id = setInterval(async () => {
+      try {
+        const res = await apiFetch<{
+          validated: boolean;
+          guestToken?: string;
+          sessionId?: string;
+          alias?: string;
+        }>('/api/sessions/guest-claim-approved', {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: pendingClaim.sessionId,
+            claimSecret: pendingClaim.claimSecret,
+            alias: guestAlias.trim() || 'Invitado',
+          }),
+        });
+        if (res.validated && res.guestToken && res.sessionId) {
+          const next = {
+            guestToken: res.guestToken,
+            sessionId: res.sessionId,
+            alias: res.alias || guestAlias.trim() || 'Invitado',
+          };
+          saveStoredGuestAuth(codeToken, next);
+          setGuestAuth(next);
+          setGuestAlias(next.alias);
+          setPendingClaim(null);
+          await loadSessionAndCart(next.guestToken);
+          showToast('¡Mesa aprobada por Recepción!');
+        }
+      } catch {
+        // Ignorar errores transitorios mientras espera aprobación
+      }
+    }, 3000);
+    return () => clearInterval(id);
+  }, [pendingClaim, guestAuth, guestAlias, codeToken, loadSessionAndCart, showToast]);
 
   useEffect(() => {
     void loadInitial();
@@ -455,16 +596,6 @@ export default function GuestQrPage() {
     };
   }, [socket, guestAuth, loadSessionAndCart, showToast]);
 
-  useEffect(() => {
-    if (activeTab === 'SALON' && resolved && salonTables.length === 0) {
-      apiFetch<{ tables: SalonTable3D[] }>(
-        `/api/tables/public-salon?restaurantId=${resolved.restaurant.id}&branchId=${resolved.branch.id}`,
-      )
-        .then((r) => setSalonTables(r.tables))
-        .catch(() => {});
-    }
-  }, [activeTab, resolved, salonTables.length]);
-
   const mutateCart = async (payload: Record<string, unknown>) => {
     setBusyAction(true);
     try {
@@ -523,17 +654,29 @@ export default function GuestQrPage() {
   };
 
   const handleAssistance = async (type: AssistanceType) => {
+    setAssistBusy(type);
     try {
       const activeAuth = await ensureGuestSession();
-      if (!activeAuth) return;
+      if (!activeAuth) {
+        showToast('No fue posible conectar con tu mesa. Intenta recargar.');
+        return;
+      }
       await apiFetch('/api/kds/assistance', {
         method: 'POST',
         guestToken: activeAuth.guestToken,
         body: JSON.stringify({ type }),
       });
-      showToast('El mesero recibió tu aviso y va en camino.');
+      const label =
+        type === 'CALL_WAITER'
+          ? 'Llamado enviado'
+          : type === 'CUTLERY_NAPKINS'
+            ? 'Solicitud de cubiertos/servilletas enviada'
+            : 'Solicitud de recoger platos enviada';
+      showToast(`${label}. El mesero recibió tu aviso.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Espera unos segundos antes de reintentar.');
+    } finally {
+      setAssistBusy(null);
     }
   };
 
@@ -731,66 +874,73 @@ export default function GuestQrPage() {
                 <span className="inline-flex items-center gap-1 rounded-full bg-[#1C1612] px-2.5 py-0.5 font-bold text-[#FAF6F0]">
                   Mesa {resolved?.table.number || '...'} · {resolved?.table.zone || ''}
                 </span>
-                <span>Sin registro · Pide directo</span>
+                <span>
+                  {guestAuth ? `Hola, ${guestAuth.alias}` : 'Acceso protegido con PIN'}
+                </span>
               </div>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setCartDrawerOpen(true)}
-            className="inline-flex min-h-[40px] touch-manipulation items-center gap-2 rounded-full bg-[#A63A14] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#8E300F]"
-          >
-            <ShoppingBag className="h-3.5 w-3.5" />
-            <span className="font-mono">{formatCop(cart.subtotalCop)}</span>
-            {totalCartCount > 0 && (
-              <span className="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">
-                {totalCartCount}
-              </span>
-            )}
-          </button>
+          {guestAuth && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={assistBusy !== null}
+                onClick={() => void handleAssistance('CALL_WAITER')}
+                title="Llamar al mesero"
+                className="inline-flex min-h-[40px] touch-manipulation items-center gap-1.5 rounded-full border border-[#E5DDD2] bg-white px-3 py-2 text-xs font-bold text-[#1C1612] shadow-xs hover:border-[#A63A14] disabled:opacity-50"
+              >
+                <BellRing className="h-3.5 w-3.5 text-[#A63A14]" />
+                <span className="hidden sm:inline">Mesero</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCartDrawerOpen(true)}
+                className="inline-flex min-h-[40px] touch-manipulation items-center gap-2 rounded-full bg-[#A63A14] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#8E300F]"
+              >
+                <ShoppingBag className="h-3.5 w-3.5" />
+                <span className="font-mono">{formatCop(cart.subtotalCop)}</span>
+                {totalCartCount > 0 && (
+                  <span className="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">
+                    {totalCartCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Pestañas */}
-        <div className="mx-auto mt-3 flex max-w-4xl rounded-full border border-[#E5DDD2] bg-[#F2EBE1] p-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('MENU')}
-            className={`min-h-[38px] flex-1 touch-manipulation rounded-full py-1.5 text-xs font-bold transition ${
-              activeTab === 'MENU'
-                ? 'bg-white text-[#1C1612] shadow-sm'
-                : 'text-[#6B5E53] hover:text-[#1C1612]'
-            }`}
-          >
-            La Carta
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('SALON')}
-            className={`min-h-[38px] flex-1 touch-manipulation rounded-full py-1.5 text-xs font-bold transition ${
-              activeTab === 'SALON'
-                ? 'bg-white text-[#1C1612] shadow-sm'
-                : 'text-[#6B5E53] hover:text-[#1C1612]'
-            }`}
-          >
-            Salón 3D
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('ACCOUNT');
-              if (guestAuth) void loadSessionAndCart(guestAuth.guestToken);
-            }}
-            className={`min-h-[38px] flex-1 touch-manipulation rounded-full py-1.5 text-xs font-bold transition ${
-              activeTab === 'ACCOUNT'
-                ? 'bg-white text-[#1C1612] shadow-sm'
-                : 'text-[#6B5E53] hover:text-[#1C1612]'
-            }`}
-          >
-            Mi Cuenta ·{' '}
-            <span className="font-mono">{formatCop(sessionSummary?.balanceCop ?? 0)}</span>
-          </button>
-        </div>
+        {guestAuth && (
+          <div className="mx-auto mt-3 flex max-w-4xl rounded-full border border-[#E5DDD2] bg-[#F2EBE1] p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('MENU')}
+              className={`min-h-[38px] flex-1 touch-manipulation rounded-full py-1.5 text-xs font-bold transition ${
+                activeTab === 'MENU'
+                  ? 'bg-white text-[#1C1612] shadow-sm'
+                  : 'text-[#6B5E53] hover:text-[#1C1612]'
+              }`}
+            >
+              La Carta
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('ACCOUNT');
+                if (guestAuth) void loadSessionAndCart(guestAuth.guestToken);
+              }}
+              className={`min-h-[38px] flex-1 touch-manipulation rounded-full py-1.5 text-xs font-bold transition ${
+                activeTab === 'ACCOUNT'
+                  ? 'bg-white text-[#1C1612] shadow-sm'
+                  : 'text-[#6B5E53] hover:text-[#1C1612]'
+              }`}
+            >
+              Mi Cuenta ·{' '}
+              <span className="font-mono">{formatCop(sessionSummary?.balanceCop ?? 0)}</span>
+            </button>
+          </div>
+        )}
       </header>
 
       {toast && (
@@ -814,9 +964,104 @@ export default function GuestQrPage() {
         </div>
       )}
 
-      {/* Contenido Principal */}
-      <div className="mx-auto mt-5 max-w-4xl px-4 space-y-5">
-        {sessionSummary &&
+      {checkingSession ? (
+        <div className="mx-auto mt-10 max-w-md px-4">
+          <div className="rounded-3xl border border-[#E8DFD3] bg-white p-6 text-center text-xs font-semibold text-[#6B5E53] shadow-sm">
+            Verificando mesa {resolved?.table.number || ''}...
+          </div>
+        </div>
+      ) : !guestAuth ? (
+        <div className="mx-auto mt-8 max-w-md px-4">
+          <div className="rounded-3xl border border-[#E5DDD2] bg-white p-6 shadow-xl space-y-5">
+            <div className="text-center space-y-2">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#FAF6F0] border border-[#E8DFD3] text-[#A63A14]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <h1 className="font-display text-2xl font-bold text-[#1C1612]">
+                Acceso a Mesa {resolved?.table.number || ''}
+              </h1>
+              <p className="text-xs leading-relaxed text-[#6B5E53]">
+                Ingresa tu nombre y el <strong>PIN de 4 dígitos</strong> entregado por el mesero o
+                Recepción para evitar pedidos no autorizados fuera del restaurante.
+              </p>
+            </div>
+
+            <form onSubmit={handleGuestPinSubmit} className="space-y-3.5">
+              <div>
+                <label className="text-xs font-bold text-[#574B40]">Tu Nombre *</label>
+                <input
+                  required
+                  maxLength={30}
+                  value={guestAlias}
+                  onChange={(e) => setGuestAlias(e.target.value)}
+                  placeholder="Ej. Carlos, Sofía..."
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2.5 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-bold text-[#574B40]">
+                  <KeyRound className="h-3.5 w-3.5 text-[#A63A14]" /> PIN de la Mesa (4 dígitos) *
+                </label>
+                <input
+                  required
+                  type="text"
+                  inputMode="numeric"
+                  pattern="\d{4}"
+                  maxLength={4}
+                  value={visitPinInput}
+                  onChange={(e) =>
+                    setVisitPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                  }
+                  placeholder="••••"
+                  className="mt-1 min-h-[48px] w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2.5 text-center font-mono text-xl font-extrabold tracking-[0.4em]"
+                />
+              </div>
+
+              {pinError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-semibold text-rose-800">
+                  {pinError}
+                </div>
+              )}
+
+              {pendingClaim && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-semibold text-amber-900">
+                  {pendingClaim.message}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={pinSubmitting}
+                className="min-h-[46px] w-full touch-manipulation rounded-full bg-[#A63A14] py-3 text-sm font-bold text-white shadow hover:bg-[#8E300F] disabled:opacity-50"
+              >
+                {pinSubmitting ? 'Validando...' : 'Ingresar a la Mesa'}
+              </button>
+            </form>
+
+            {(!resolved?.activeSessions?.some((s) => s.pinApproved) || !resolved?.activeSessions?.length) &&
+              !pendingClaim && (
+                <div className="border-t border-[#EFE8DE] pt-3.5 text-center space-y-2">
+                  <p className="text-[11px] text-[#6B5E53]">
+                    ¿Acabas de sentarte y aún no tienes el PIN?
+                  </p>
+                  <button
+                    type="button"
+                    disabled={pinSubmitting}
+                    onClick={() => void handleRequestPinApproval()}
+                    className="min-h-[40px] w-full touch-manipulation rounded-full border border-[#DDD3C5] bg-[#FAF6F0] px-4 py-2 text-xs font-bold text-[#1C1612] hover:border-[#A63A14] disabled:opacity-50"
+                  >
+                    Solicitar PIN / Apertura en Recepción
+                  </button>
+                </div>
+              )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Contenido Principal */}
+          <div className="mx-auto mt-5 max-w-4xl px-4 space-y-5">
+            {sessionSummary &&
           sessionSummary.rounds.some(
             (r) =>
               r.status === 'RECEIVED' || r.status === 'PREPARING' || r.status === 'READY',
@@ -1091,51 +1336,36 @@ export default function GuestQrPage() {
           </div>
         )}
 
-        {activeTab === 'SALON' && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E8DFD3] bg-white px-4 py-3 text-xs text-[#6B5E53]">
-              <span>
-                Vista de disponibilidad del salón desde{' '}
-                <strong className="text-[#1C1612]">Mesa {resolved?.table.number}</strong>.
-              </span>
-              <Link
-                href="/salon"
-                className="rounded-full bg-[#1C1612] px-3.5 py-1.5 text-[11px] font-bold text-white"
-              >
-                Explorar o Reservar Otra Mesa →
-              </Link>
-            </div>
-            <Salon3DViewer tables={salonTables} selectedTableId={resolved?.table.id} />
-          </div>
-        )}
-
         {activeTab === 'ACCOUNT' && (
           <div className="space-y-5">
             {/* Botones rápidos de atención en mesa */}
             <div className="grid grid-cols-3 gap-2.5">
               <button
                 type="button"
-                onClick={() => handleAssistance('CALL_WAITER')}
-                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95"
+                disabled={assistBusy !== null}
+                onClick={() => void handleAssistance('CALL_WAITER')}
+                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95 disabled:opacity-50"
               >
                 <BellRing className="h-4 w-4 text-[#A63A14]" />
-                Llamar Mesero
+                {assistBusy === 'CALL_WAITER' ? 'Enviando...' : 'Llamar Mesero'}
               </button>
               <button
                 type="button"
-                onClick={() => handleAssistance('CUTLERY_NAPKINS')}
-                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95"
+                disabled={assistBusy !== null}
+                onClick={() => void handleAssistance('CUTLERY_NAPKINS')}
+                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95 disabled:opacity-50"
               >
                 <Utensils className="h-4 w-4 text-[#A63A14]" />
-                Cubiertos / Serv.
+                {assistBusy === 'CUTLERY_NAPKINS' ? 'Enviando...' : 'Cubiertos / Serv.'}
               </button>
               <button
                 type="button"
-                onClick={() => handleAssistance('CLEAN_TABLE')}
-                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95"
+                disabled={assistBusy !== null}
+                onClick={() => void handleAssistance('CLEAN_TABLE')}
+                className="flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#E8DFD3] bg-white p-3 text-xs font-bold text-[#1C1612] shadow-sm active:scale-95 disabled:opacity-50"
               >
                 <Sparkles className="h-4 w-4 text-[#A63A14]" />
-                Recoger Platos
+                {assistBusy === 'CLEAN_TABLE' ? 'Enviando...' : 'Recoger Platos'}
               </button>
             </div>
 
@@ -1321,14 +1551,15 @@ export default function GuestQrPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      if (!guestAuth) return;
+                      const activeAuth = await ensureGuestSession();
+                      if (!activeAuth) return;
                       try {
                         await apiFetch('/api/sessions/guest/apply-coupon', {
                           method: 'POST',
-                          guestToken: guestAuth.guestToken,
+                          guestToken: activeAuth.guestToken,
                           body: JSON.stringify({ code: couponCode }),
                         });
-                        await loadSessionAndCart(guestAuth.guestToken);
+                        await loadSessionAndCart(activeAuth.guestToken);
                         showToast('Cupón aplicado.');
                       } catch (err) {
                         showToast(err instanceof Error ? err.message : 'Cupón inválido');
@@ -1738,6 +1969,8 @@ export default function GuestQrPage() {
             <span className="font-mono text-[#FCD34D]">{formatCop(cart.subtotalCop)}</span>
           </button>
         </div>
+      )}
+        </>
       )}
 
       {/* Modal Personalización del Plato */}

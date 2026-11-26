@@ -21,12 +21,15 @@ El proyecto viene preconfigurado para ejecutarse localmente con **SQLite** y **a
 # 1. Instalar dependencias (si no se instalaron previamente)
 npm install
 
-# 2. Compilar paquete compartido, crear BD local y cargar datos de prueba
+# 2. Crear la configuración local (solo la primera vez)
+cp .env.example apps/api/.env
+
+# 3. Compilar paquete compartido, crear BD local y cargar datos de prueba
 npm run build:shared
 npm run db:local:push
 npm run db:seed
 
-# 3. Iniciar Backend API (puerto 4000) y Frontend Web (puerto 3000) en terminales separadas
+# 4. Iniciar Backend API (puerto 4000) y Frontend Web (puerto 3000) en terminales separadas
 npm run dev:api
 npm run dev:web
 ```

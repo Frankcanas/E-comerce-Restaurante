@@ -322,11 +322,14 @@ export class SessionsService {
     staffUserId: string,
     label = 'Principal',
     allowSplitSession = false,
-    requirePinApproval = false,
+    requirePinApproval?: boolean,
   ) {
-    const table = await this.prisma.table.findFirst({
-      where: { id: tableId, restaurantId, branchId, active: true },
-    });
+    const [table, branch] = await Promise.all([
+      this.prisma.table.findFirst({
+        where: { id: tableId, restaurantId, branchId, active: true },
+      }),
+      this.prisma.branch.findUnique({ where: { id: branchId } }),
+    ]);
     if (!table) throw new NotFoundException('Mesa no encontrada.');
 
     if (!allowSplitSession) {
@@ -338,6 +341,7 @@ export class SessionsService {
       }
     }
 
+    const usePin = requirePinApproval ?? branch?.requireSessionPin ?? true;
     const visitPin = String(Math.floor(1000 + Math.random() * 9000));
     const session = await this.prisma.tableSession.create({
       data: {
@@ -346,7 +350,7 @@ export class SessionsService {
         tableId,
         sessionLabel: label,
         visitPin,
-        requirePinApproval,
+        requirePinApproval: usePin,
         pinApproved: true,
         status: 'OPEN',
         openedByUserId: staffUserId,
@@ -396,6 +400,47 @@ export class SessionsService {
       publicLabel: 'Ocupada',
     });
     return updated;
+  }
+
+  async rejectPendingSession(
+    restaurantId: string,
+    branchId: string,
+    sessionId: string,
+  ) {
+    const session = await this.prisma.tableSession.findFirst({
+      where: { id: sessionId, restaurantId, branchId },
+      include: { items: true },
+    });
+    if (!session) throw new NotFoundException('Sesión no encontrada.');
+    if (session.items.length > 0) {
+      throw new BadRequestException('La mesa ya tiene consumos registrados.');
+    }
+
+    await this.prisma.tableSession.update({
+      where: { id: session.id },
+      data: { status: 'CANCELLED', closedAt: new Date() },
+    });
+    await this.cache.set(`revoked_session:${session.id}`, '1', 3600 * 12);
+
+    const remainingOpen = await this.prisma.tableSession.count({
+      where: {
+        tableId: session.tableId,
+        status: { in: ['OPEN', 'PAYMENT_PENDING'] },
+      },
+    });
+    if (remainingOpen === 0) {
+      await this.prisma.table.update({
+        where: { id: session.tableId },
+        data: { status: 'AVAILABLE' },
+      });
+      this.realtime.emitTableStatus(restaurantId, branchId, {
+        tableId: session.tableId,
+        status: 'AVAILABLE',
+        publicColor: 'GREEN',
+        publicLabel: 'Libre',
+      });
+    }
+    return { ok: true };
   }
 
   async resetPinAndUnblock(
@@ -793,7 +838,18 @@ export class SessionsController {
       user.sub,
       body?.label ?? 'Principal',
       Boolean(body?.allowSplitSession),
-      Boolean(body?.requirePinApproval),
+      body?.requirePinApproval,
+    );
+  }
+
+  @Post('staff/:sessionId/reject-pending')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'RECEPTION')
+  rejectPending(@CurrentStaff() user: StaffJwtPayload, @Param('sessionId') sessionId: string) {
+    return this.sessionsService.rejectPendingSession(
+      user.restaurantId,
+      user.branchId,
+      sessionId,
     );
   }
 

@@ -18,6 +18,17 @@ export interface SessionCartState {
   items: CartItemEntry[];
 }
 
+export interface AssistanceRequestEntry {
+  id: string;
+  sessionId: string;
+  tableId: string;
+  tableNumber: string;
+  zone: string;
+  type: string;
+  alias: string;
+  createdAt: string;
+}
+
 /**
  * Almacén unificado para caché, carritos colaborativos y cooldowns anti-spam.
  * Usa Redis cuando REDIS_URL está configurado y memoria local para ejecución cero-dependencias.
@@ -111,6 +122,42 @@ export class CacheStoreService implements OnModuleInit, OnModuleDestroy {
     if (existing) return false;
     await this.set(key, '1', cooldownSeconds);
     return true;
+  }
+
+  private assistanceKey(restaurantId: string, branchId: string): string {
+    return `assist-queue:${restaurantId}:${branchId}`;
+  }
+
+  async addAssistanceRequest(
+    restaurantId: string,
+    branchId: string,
+    entry: AssistanceRequestEntry,
+  ): Promise<void> {
+    const key = this.assistanceKey(restaurantId, branchId);
+    const list = (await this.getJson<AssistanceRequestEntry[]>(key)) ?? [];
+    const next = [entry, ...list.filter((item) => item.id !== entry.id)].slice(0, 50);
+    await this.setJson(key, next, 7200);
+  }
+
+  async listAssistanceRequests(
+    restaurantId: string,
+    branchId: string,
+  ): Promise<AssistanceRequestEntry[]> {
+    const key = this.assistanceKey(restaurantId, branchId);
+    const list = (await this.getJson<AssistanceRequestEntry[]>(key)) ?? [];
+    const cutoff = Date.now() - 2 * 3600 * 1000;
+    return list.filter((item) => Date.parse(item.createdAt) >= cutoff);
+  }
+
+  async resolveAssistanceRequest(
+    restaurantId: string,
+    branchId: string,
+    requestId: string,
+  ): Promise<void> {
+    const key = this.assistanceKey(restaurantId, branchId);
+    const list = await this.listAssistanceRequests(restaurantId, branchId);
+    const next = list.filter((item) => item.id !== requestId);
+    await this.setJson(key, next, 7200);
   }
 
   isRedisConnected(): boolean {
