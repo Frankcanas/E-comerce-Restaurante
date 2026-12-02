@@ -561,7 +561,7 @@ export class SessionsService {
       const found = await this.prisma.discountRule.findFirst({
         where: { id: session.discountId, active: true },
       });
-      if (found) {
+      if (found && (!found.expiresAt || found.expiresAt >= new Date())) {
         discountRule = {
           id: found.id,
           code: found.code,
@@ -631,7 +631,64 @@ export class SessionsService {
     });
   }
 
-  async getSessionSummary(sessionId: string) {
+  async expireStaleVerifyingPayments(sessionId: string) {
+    const now = new Date();
+    const expiredResult = await this.prisma.paymentTransaction.updateMany({
+      where: {
+        tableSessionId: sessionId,
+        status: 'VERIFYING',
+        expiresAt: { lt: now },
+      },
+      data: { status: 'EXPIRED' },
+    });
+    if (expiredResult.count === 0) return;
+
+    const activePending = await this.prisma.paymentTransaction.count({
+      where: {
+        tableSessionId: sessionId,
+        status: { in: ['VERIFYING', 'INITIATED'] },
+      },
+    });
+    if (activePending > 0) return;
+
+    const session = await this.prisma.tableSession.findUnique({ where: { id: sessionId } });
+    if (!session || session.status !== 'PAYMENT_PENDING') return;
+
+    await this.prisma.$transaction([
+      this.prisma.tableSession.update({
+        where: { id: session.id },
+        data: { status: 'OPEN' },
+      }),
+      this.prisma.table.update({
+        where: { id: session.tableId },
+        data: { status: 'OCCUPIED' },
+      }),
+    ]);
+
+    this.realtime.emitTableStatus(session.restaurantId, session.branchId, {
+      tableId: session.tableId,
+      status: 'OCCUPIED',
+      publicColor: 'RED',
+      publicLabel: 'Ocupada',
+    });
+  }
+
+  async getSessionSummary(
+    sessionId: string,
+    tenantFilter?: { restaurantId: string; branchId: string },
+  ) {
+    if (tenantFilter) {
+      const owned = await this.prisma.tableSession.findFirst({
+        where: {
+          id: sessionId,
+          restaurantId: tenantFilter.restaurantId,
+          branchId: tenantFilter.branchId,
+        },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Sesión no encontrada.');
+    }
+    await this.expireStaleVerifyingPayments(sessionId);
     await this.recalculateSessionTotals(sessionId);
     const session = await this.prisma.tableSession.findUnique({
       where: { id: sessionId },
@@ -768,10 +825,18 @@ export class SessionsService {
       throw new BadRequestException('El cupón alcanzó su límite de usos.');
     }
 
-    await this.prisma.tableSession.update({
-      where: { id: session.id },
-      data: { discountId: rule.id, discountCode: cleanCode },
-    });
+    if (session.discountId !== rule.id) {
+      await this.prisma.$transaction([
+        this.prisma.tableSession.update({
+          where: { id: session.id },
+          data: { discountId: rule.id, discountCode: cleanCode },
+        }),
+        this.prisma.discountRule.update({
+          where: { id: rule.id },
+          data: { usedCount: { increment: 1 } },
+        }),
+      ]);
+    }
 
     return this.getSessionSummary(session.id);
   }
@@ -905,8 +970,14 @@ export class SessionsController {
   @Get('staff/:sessionId')
   @UseGuards(StaffAuthGuard)
   @Roles('ADMIN', 'RECEPTION', 'WAITER')
-  getStaffSession(@Param('sessionId') sessionId: string) {
-    return this.sessionsService.getSessionSummary(sessionId);
+  getStaffSession(
+    @CurrentStaff() user: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.sessionsService.getSessionSummary(sessionId, {
+      restaurantId: user.restaurantId,
+      branchId: user.branchId,
+    });
   }
 }
 

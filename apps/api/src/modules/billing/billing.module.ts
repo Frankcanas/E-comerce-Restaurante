@@ -37,6 +37,7 @@ import {
 
 export interface DianTransmitRequest {
   invoiceId: string;
+  tableSessionId: string;
   docType: FiscalDocType;
   customerDocType: string;
   customerDocNumber: string;
@@ -82,7 +83,7 @@ class SandboxDianAdapter implements DianProviderAdapter {
       accepted: true,
       cufeCude: `${req.docType === 'FEV' ? 'CUFE' : 'CUDE'}-SANDBOX-${hash}`,
       invoiceNumber: `${prefix}-${seq}`,
-      pdfUrl: `/api/billing/receipt/${req.invoiceId}/html`,
+      pdfUrl: `/api/billing/receipt/${req.tableSessionId}`,
       rawResponse: { environment: 'sandbox', dianValidatedAt: new Date().toISOString() },
     };
   }
@@ -131,12 +132,23 @@ export class BillingService implements OnModuleInit {
       customerName: string;
       customerEmail?: string;
     },
+    tenantFilter?: { restaurantId: string; branchId: string },
   ) {
     const session = await this.prisma.tableSession.findUnique({
       where: { id: sessionId },
       include: { restaurant: true },
     });
-    if (!session) throw new NotFoundException('Sesión no encontrada.');
+    if (
+      !session ||
+      (tenantFilter &&
+        (session.restaurantId !== tenantFilter.restaurantId ||
+          session.branchId !== tenantFilter.branchId))
+    ) {
+      throw new NotFoundException('Sesión no encontrada.');
+    }
+    if (session.totalCop <= 0) {
+      throw new BadRequestException('La mesa aún no tiene consumos facturables.');
+    }
 
     const existingActive = await this.prisma.electronicInvoice.findFirst({
       where: {
@@ -181,11 +193,22 @@ export class BillingService implements OnModuleInit {
     return invoice;
   }
 
-  async processDianQueueJob(invoiceId: string) {
+  async processDianQueueJob(
+    invoiceId: string,
+    tenantFilter?: { restaurantId: string; branchId: string },
+  ) {
     const invoice = await this.prisma.electronicInvoice.findUnique({
       where: { id: invoiceId },
     });
-    if (!invoice) return null;
+    if (
+      !invoice ||
+      (tenantFilter &&
+        (invoice.restaurantId !== tenantFilter.restaurantId ||
+          invoice.branchId !== tenantFilter.branchId))
+    ) {
+      if (tenantFilter) throw new NotFoundException('Comprobante no encontrado.');
+      return null;
+    }
 
     const adapter =
       this.adapters.get(invoice.provider as DianProviderName) ?? this.adapters.get('SANDBOX')!;
@@ -198,6 +221,7 @@ export class BillingService implements OnModuleInit {
 
       const res = await adapter.transmit({
         invoiceId: invoice.id,
+        tableSessionId: invoice.tableSessionId,
         docType: invoice.docType as FiscalDocType,
         customerDocType: invoice.customerDocType,
         customerDocNumber: invoice.customerDocNumber,
@@ -373,17 +397,30 @@ export class BillingController {
   @Post('staff/issue/:sessionId')
   @UseGuards(StaffAuthGuard)
   @Roles('ADMIN', 'RECEPTION')
-  staffIssue(@Param('sessionId') sessionId: string, @Body() body: unknown) {
+  staffIssue(
+    @CurrentStaff() staff: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body() body: unknown,
+  ) {
     const parsed = issueInvoiceSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
-    return this.billingService.issueInvoiceForSession(sessionId, parsed.data);
+    return this.billingService.issueInvoiceForSession(sessionId, parsed.data, {
+      restaurantId: staff.restaurantId,
+      branchId: staff.branchId,
+    });
   }
 
   @Post('staff/:invoiceId/retry')
   @UseGuards(StaffAuthGuard)
   @Roles('ADMIN', 'RECEPTION')
-  retryInvoice(@Param('invoiceId') invoiceId: string) {
-    return this.billingService.processDianQueueJob(invoiceId);
+  retryInvoice(
+    @CurrentStaff() staff: StaffJwtPayload,
+    @Param('invoiceId') invoiceId: string,
+  ) {
+    return this.billingService.processDianQueueJob(invoiceId, {
+      restaurantId: staff.restaurantId,
+      branchId: staff.branchId,
+    });
   }
 
   @Post('staff/:invoiceId/credit-note')

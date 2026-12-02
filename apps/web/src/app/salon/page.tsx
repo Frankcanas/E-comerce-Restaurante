@@ -115,11 +115,25 @@ export default function SalonPage() {
     const onLayout = () => {
       void loadData();
     };
+    const onMenu = (p: { menuItemId: string; isAvailable: boolean }) => {
+      setMenu((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((it) =>
+                it.id === p.menuItemId ? { ...it, isAvailable: p.isAvailable } : it,
+              ),
+            }
+          : prev,
+      );
+    };
     socket.on(SOCKET_EVENTS.TABLE_STATUS_CHANGED, onStatus);
     socket.on(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, onLayout);
+    socket.on(SOCKET_EVENTS.MENU_AVAILABILITY_CHANGED, onMenu);
     return () => {
       socket.off(SOCKET_EVENTS.TABLE_STATUS_CHANGED, onStatus);
       socket.off(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, onLayout);
+      socket.off(SOCKET_EVENTS.MENU_AVAILABILITY_CHANGED, onMenu);
     };
   }, [socket, loadData]);
 
@@ -267,6 +281,12 @@ export default function SalonPage() {
                       Ambiente: <strong>{selected.zone}</strong> · Hasta{' '}
                       <strong>{selected.capacity} comensales</strong>
                     </p>
+                    {selected.publicColor !== 'GREEN' && (
+                      <p className="mt-2 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800">
+                        Ahora mismo figura como {(selected.publicLabel ?? 'no disponible').toLowerCase()};
+                        puedes reservarla para un horario posterior.
+                      </p>
+                    )}
                   </div>
 
                   <form onSubmit={handleReserve} className="space-y-3">

@@ -289,10 +289,14 @@ export default function GuestQrPage() {
   // Factura opcional por correo al final
   const [wantElectronicInvoice, setWantElectronicInvoice] = useState(false);
   const [docType, setDocType] = useState<'ELECTRONIC_POS' | 'FEV'>('ELECTRONIC_POS');
+  const [customerDocType, setCustomerDocType] = useState<
+    'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE'
+  >('CONSUMIDOR_FINAL');
   const [customerDocNumber, setCustomerDocNumber] = useState(CONSUMIDOR_FINAL_DOC);
   const [customerName, setCustomerName] = useState(CONSUMIDOR_FINAL_NAME);
   const [customerEmail, setCustomerEmail] = useState('');
   const [receiptModalOpen, setReceiptModalOpen] = useState(false);
+  const [closedSessionId, setClosedSessionId] = useState<string | null>(null);
 
   const showToast = useCallback((m: string) => {
     setToast(m);
@@ -426,6 +430,7 @@ export default function GuestQrPage() {
           alias: res.alias || cleanAlias,
         };
         saveStoredGuestAuth(codeToken, next);
+        setClosedSessionId(null);
         setGuestAuth(next);
         setGuestAlias(next.alias);
         setPendingClaim(null);
@@ -565,11 +570,15 @@ export default function GuestQrPage() {
     };
     const onItemStatus = () => void loadSessionAndCart(guestAuth.guestToken);
     const onPayment = (p: { settled?: boolean }) => {
-      void loadSessionAndCart(guestAuth.guestToken);
       if (p.settled) {
         setPendingDigitalTx(null);
+        setClosedSessionId(guestAuth.sessionId);
+        saveStoredGuestAuth(codeToken, null);
+        setGuestAuth(null);
         showToast('¡Cuenta liquidada! Gracias por elegir La Brasa Dorada.');
+        return;
       }
+      void loadSessionAndCart(guestAuth.guestToken);
     };
     const onMenu = (p: { menuItemId: string; isAvailable: boolean; stockQuantity: number | null }) => {
       setItems((prev) =>
@@ -696,19 +705,28 @@ export default function GuestQrPage() {
           status: string;
           statusMessage?: string | null;
           message?: string;
+          session?: { id?: string; status?: string };
         }>('/api/payments/guest/verify-wompi', {
           method: 'POST',
           guestToken: activeAuth.guestToken,
           body: JSON.stringify(opts),
         });
-        await loadSessionAndCart(activeAuth.guestToken);
         if (res.status === 'APPROVED') {
           setPendingDigitalTx(null);
+          if (res.session?.status === 'CLOSED') {
+            setClosedSessionId(res.session.id || activeAuth.sessionId);
+            saveStoredGuestAuth(codeToken, null);
+            setGuestAuth(null);
+          } else {
+            await loadSessionAndCart(activeAuth.guestToken);
+          }
           showToast('¡Pago aprobado y conciliado en Wompi Colombia!');
         } else if (res.status === 'REJECTED') {
+          await loadSessionAndCart(activeAuth.guestToken);
           setPendingDigitalTx(null);
           showToast(res.statusMessage || 'Pago rechazado en Wompi. Puedes intentar de nuevo.');
         } else {
+          await loadSessionAndCart(activeAuth.guestToken);
           showToast(res.message || 'Pago en validación por Wompi...');
         }
       } catch (err) {
@@ -828,7 +846,12 @@ export default function GuestQrPage() {
         guestToken: activeAuth.guestToken,
         body: JSON.stringify({
           docType,
-          customerDocType: customerDocNumber === CONSUMIDOR_FINAL_DOC ? 'CONSUMIDOR_FINAL' : 'NIT',
+          customerDocType:
+            customerDocNumber.trim() === CONSUMIDOR_FINAL_DOC
+              ? 'CONSUMIDOR_FINAL'
+              : customerDocType === 'CONSUMIDOR_FINAL'
+                ? 'CC'
+                : customerDocType,
           customerDocNumber,
           customerName,
           customerEmail,
@@ -968,6 +991,37 @@ export default function GuestQrPage() {
         <div className="mx-auto mt-10 max-w-md px-4">
           <div className="rounded-3xl border border-[#E8DFD3] bg-white p-6 text-center text-xs font-semibold text-[#6B5E53] shadow-sm">
             Verificando mesa {resolved?.table.number || ''}...
+          </div>
+        </div>
+      ) : !guestAuth && closedSessionId ? (
+        <div className="mx-auto mt-8 max-w-md px-4">
+          <div className="rounded-3xl border border-emerald-200 bg-white p-6 text-center shadow-xl space-y-4">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-[#3D6B35]">
+              <CheckCircle2 className="h-6 w-6" />
+            </div>
+            <h1 className="font-display text-2xl font-bold text-[#1C1612]">
+              ¡Cuenta Pagada y Cerrada!
+            </h1>
+            <p className="text-xs leading-relaxed text-[#6B5E53]">
+              Gracias por visitar <strong>{resolved?.restaurant.name || 'La Brasa Dorada'}</strong>.
+              Tu comprobante de consumo y factura DIAN ya están listos.
+            </p>
+            <div className="flex flex-col gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReceiptModalOpen(true)}
+                className="inline-flex min-h-[46px] w-full touch-manipulation items-center justify-center gap-2 rounded-full bg-[#3D6B35] py-3 text-sm font-bold text-white shadow"
+              >
+                <Receipt className="h-4 w-4" /> Ver Comprobante / Tirilla 80mm
+              </button>
+              <button
+                type="button"
+                onClick={() => setClosedSessionId(null)}
+                className="min-h-[42px] w-full touch-manipulation rounded-full border border-[#DDD3C5] bg-[#FAF6F0] py-2.5 text-xs font-bold text-[#574B40]"
+              >
+                Iniciar Nueva Visita en Mesa
+              </button>
+            </div>
           </div>
         </div>
       ) : !guestAuth ? (
@@ -1508,12 +1562,20 @@ export default function GuestQrPage() {
                                       <span className="font-mono">{formatElapsedMs(itemElapsed)}</span>
                                     </p>
                                   </div>
-                                  <span className="font-mono font-bold text-[#1C1612]">
-                                    {it.isComplimentary
-                                      ? 'Cortesía'
-                                      : formatCop(
-                                          (it.unitPriceCop + it.modifiersTotalCop) * it.quantity,
-                                        )}
+                                  <span
+                                    className={`font-mono font-bold ${
+                                      it.status === 'CANCELLED'
+                                        ? 'text-rose-600 line-through'
+                                        : 'text-[#1C1612]'
+                                    }`}
+                                  >
+                                    {it.status === 'CANCELLED'
+                                      ? 'Anulado'
+                                      : it.isComplimentary
+                                        ? 'Cortesía'
+                                        : formatCop(
+                                            (it.unitPriceCop + it.modifiersTotalCop) * it.quantity,
+                                          )}
                                   </span>
                                 </div>
                                 {st.step > 0 && (
@@ -1907,9 +1969,9 @@ export default function GuestQrPage() {
                 </div>
               )}
 
-              {wantElectronicInvoice && (
+              {wantElectronicInvoice && !sessionSummary?.invoices[0] && (
                 <form onSubmit={handleIssueInvoice} className="space-y-3 pt-2 border-t border-[#EFE8DE]">
-                  <div className="grid gap-2.5 sm:grid-cols-3 text-xs">
+                  <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
                     <select
                       value={docType}
                       onChange={(e) => setDocType(e.target.value as 'ELECTRONIC_POS' | 'FEV')}
@@ -1917,6 +1979,21 @@ export default function GuestQrPage() {
                     >
                       <option value="ELECTRONIC_POS">Doc. Equivalente POS</option>
                       <option value="FEV">Factura Electrónica (FEV)</option>
+                    </select>
+                    <select
+                      value={customerDocType}
+                      onChange={(e) =>
+                        setCustomerDocType(
+                          e.target.value as 'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE',
+                        )
+                      }
+                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
+                    >
+                      <option value="CONSUMIDOR_FINAL">Consumidor Final</option>
+                      <option value="CC">Cédula (CC)</option>
+                      <option value="NIT">NIT</option>
+                      <option value="CE">Cédula Extranjería</option>
+                      <option value="PASAPORTE">Pasaporte</option>
                     </select>
                     <input
                       value={customerDocNumber}
@@ -2193,9 +2270,9 @@ export default function GuestQrPage() {
         </div>
       )}
 
-      {receiptModalOpen && guestAuth && (
+      {receiptModalOpen && (guestAuth || closedSessionId) && (
         <ThermalReceiptModal
-          sessionId={guestAuth.sessionId}
+          sessionId={guestAuth?.sessionId || closedSessionId!}
           onClose={() => setReceiptModalOpen(false)}
         />
       )}

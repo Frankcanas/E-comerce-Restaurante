@@ -125,10 +125,12 @@ export function KdsBoard({
     const onConnect = () => void loadSnapshot();
     socket.on(SOCKET_EVENTS.ORDER_ROUND_CREATED, onNewRound);
     socket.on(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, onStatus);
+    socket.on(SOCKET_EVENTS.MENU_AVAILABILITY_CHANGED, onStatus);
     socket.on('connect', onConnect);
     return () => {
       socket.off(SOCKET_EVENTS.ORDER_ROUND_CREATED, onNewRound);
       socket.off(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, onStatus);
+      socket.off(SOCKET_EVENTS.MENU_AVAILABILITY_CHANGED, onStatus);
       socket.off('connect', onConnect);
     };
   }, [socket, shiftStarted, loadSnapshot]);

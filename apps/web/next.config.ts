@@ -4,8 +4,6 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: [
     'localhost',
     '127.0.0.1',
-    '10.1.22.8',
-    'h4gr58gx-3000.use2.devtunnels.ms',
     '*.use2.devtunnels.ms',
     '*.devtunnels.ms',
   ],

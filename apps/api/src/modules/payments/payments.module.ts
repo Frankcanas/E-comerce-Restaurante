@@ -834,9 +834,12 @@ export class PaymentsService {
     });
     if (existing) return { transaction: existing, deduplicated: true };
 
-    const session = await this.sessionsService.getSessionSummary(sessionId);
-    if (session.restaurantId !== staff.restaurantId) {
-      throw new UnauthorizedException('Sesión fuera de tu establecimiento.');
+    const session = await this.sessionsService.getSessionSummary(sessionId, {
+      restaurantId: staff.restaurantId,
+      branchId: staff.branchId,
+    });
+    if (session.balanceCop <= 0) {
+      throw new BadRequestException('La cuenta ya se encuentra totalmente pagada.');
     }
 
     const restaurant = await this.prisma.restaurant.findUnique({
@@ -848,6 +851,9 @@ export class PaymentsService {
       session.balanceCop,
       input.amountCop ?? session.balanceCop,
     );
+    if (amountDueConsumption <= 0) {
+      throw new BadRequestException('El monto a cobrar debe ser mayor a $0 COP.');
+    }
     const tipCop = Math.max(0, input.tipCop ?? 0);
 
     let totalCollectCop = amountDueConsumption + tipCop;
@@ -861,6 +867,15 @@ export class PaymentsService {
       input.method === 'CASH' && cashReceivedCop !== null
         ? calculateCashChangeCop(totalCollectCop, cashReceivedCop)
         : null;
+
+    await this.prisma.paymentTransaction.updateMany({
+      where: {
+        tableSessionId: session.id,
+        status: 'INITIATED',
+        method: { in: ['CASH', 'POS_CARD'] },
+      },
+      data: { status: 'EXPIRED' },
+    });
 
     const tx = await this.prisma.paymentTransaction.create({
       data: {

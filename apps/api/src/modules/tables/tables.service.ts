@@ -190,6 +190,9 @@ export class TablesService {
         ...(input.posY !== undefined ? { posY: input.posY } : {}),
         ...(input.rotationY !== undefined ? { rotationY: input.rotationY } : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.status === 'AVAILABLE' && current.status === 'MERGED'
+          ? { mergedIntoTableId: null }
+          : {}),
       },
     });
 
@@ -400,13 +403,38 @@ export class TablesService {
       where: { id: input.tableId, restaurantId, branchId, active: true },
     });
     if (!table) throw new NotFoundException('Mesa no encontrada.');
+    if (input.partySize > table.capacity) {
+      throw new BadRequestException(
+        `La mesa ${table.number} tiene capacidad máxima para ${table.capacity} personas.`,
+      );
+    }
 
     const branch = await this.prisma.branch.findUnique({ where: { id: branchId } });
+    const windowMin = branch?.reservationWindowMin ?? 60;
     const graceMin = branch?.reservationGraceMin ?? 15;
     const reservedForDate = new Date(input.reservedFor);
     if (Number.isNaN(reservedForDate.getTime())) {
       throw new BadRequestException('Fecha de reserva inválida.');
     }
+    if (reservedForDate.getTime() < Date.now() - 5 * 60 * 1000) {
+      throw new BadRequestException('No puedes crear una reserva en el pasado.');
+    }
+
+    const conflictStart = new Date(reservedForDate.getTime() - (windowMin + graceMin) * 60 * 1000);
+    const conflictEnd = new Date(reservedForDate.getTime() + (windowMin + graceMin) * 60 * 1000);
+    const overlapping = await this.prisma.reservation.findFirst({
+      where: {
+        tableId: table.id,
+        status: 'CONFIRMED',
+        reservedFor: { gte: conflictStart, lte: conflictEnd },
+      },
+    });
+    if (overlapping) {
+      throw new BadRequestException(
+        `La mesa ${table.number} ya tiene otra reserva confirmada cerca de ese horario.`,
+      );
+    }
+
     const expiresAt = new Date(reservedForDate.getTime() + graceMin * 60 * 1000);
 
     const reservation = await this.prisma.reservation.create({
@@ -457,6 +485,11 @@ export class TablesService {
       where: { id: reservationId, restaurantId, branchId },
     });
     if (!reservation) throw new NotFoundException('Reserva no encontrada.');
+    if (reservation.status !== 'CONFIRMED') {
+      throw new BadRequestException(
+        `La reserva ya se encuentra en estado ${reservation.status}.`,
+      );
+    }
 
     if (action === 'CANCEL' || action === 'NO_SHOW') {
       const nextStatus = action === 'CANCEL' ? 'CANCELLED' : 'NO_SHOW';
@@ -475,6 +508,13 @@ export class TablesService {
         publicLabel: 'Libre',
       });
       return { ok: true, status: nextStatus };
+    }
+
+    const existingOpen = await this.prisma.tableSession.findFirst({
+      where: { tableId: reservation.tableId, status: { in: ['OPEN', 'PAYMENT_PENDING'] } },
+    });
+    if (existingOpen) {
+      throw new BadRequestException('La mesa ya tiene una sesión abierta en curso.');
     }
 
     // CHECK_IN abre sesión en la mesa

@@ -120,8 +120,9 @@ export default function HomePage() {
               Fuego de leña, sabor colombiano y servicio sin esperas.
             </h1>
             <p className="mt-4 max-w-xl text-sm leading-relaxed text-[#E7DDD1] sm:text-base">
-              Escanea el QR de tu mesa, ordena directo a cocina y barra sin registros ni contraseñas,
-              y elige al final si pagas en línea, en efectivo o con datáfono.
+              Escanea el QR de tu mesa, ingresa con el PIN de 4 dígitos entregado por el mesero sin
+              descargar apps ni crear cuentas, y elige al final si pagas en línea, en efectivo o
+              con datáfono.
             </p>
 
             <div className="mt-8 flex flex-wrap gap-3">
@@ -130,7 +131,7 @@ export default function HomePage() {
                 className="inline-flex min-h-[46px] items-center gap-2 rounded-full bg-[#A63A14] px-6 py-3.5 text-sm font-bold text-white shadow-lg transition hover:bg-[#8E300F]"
               >
                 <QrCode className="h-4 w-4 text-[#FCD34D]" />
-                Abrir Carta Mesa M1 (Sin Registro)
+                Abrir Carta Mesa M1 (PIN demo: 1234)
               </Link>
               <Link
                 href="/salon"
@@ -163,9 +164,10 @@ export default function HomePage() {
               <Clock className="h-4 w-4" />
             </span>
             <div>
-              <h3 className="text-sm font-bold text-[#1C1612]">Pedir sin Registro</h3>
+              <h3 className="text-sm font-bold text-[#1C1612]">Acceso Ágil con PIN de Mesa</h3>
               <p className="mt-0.5 text-xs leading-relaxed text-[#6B5E53]">
-                Escanea el QR de la mesa y ordena de inmediato directo a parrilla y barra.
+                Sin cuentas ni formularios: solo el PIN de 4 dígitos de tu mesa para ordenar directo
+                a parrilla y barra.
               </p>
             </div>
           </div>

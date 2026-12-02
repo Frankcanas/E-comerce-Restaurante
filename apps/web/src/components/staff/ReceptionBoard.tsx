@@ -18,7 +18,14 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { formatCop, SOCKET_EVENTS, TABLE_STATUSES, type TableStatus } from '@gastro-qr/shared';
+import {
+  calculateCashChangeCop,
+  formatCop,
+  roundCashCop,
+  SOCKET_EVENTS,
+  TABLE_STATUSES,
+  type TableStatus,
+} from '@gastro-qr/shared';
 import { apiFetch, formatAssistanceLabel, type AssistanceAlertItem } from '@/lib/api';
 import { useSocketRoom } from '@/lib/useSocketRoom';
 import { ThermalReceiptModal } from '@/components/ThermalReceiptModal';
@@ -70,6 +77,14 @@ export interface SessionDetail {
     status: string;
     isComplimentary: boolean;
     participantAlias: string;
+  }>;
+  payments?: Array<{
+    id: string;
+    method: string;
+    amountCop: number;
+    tipCop: number;
+    status: string;
+    createdAt: string;
   }>;
 }
 
@@ -148,9 +163,21 @@ export function ReceptionBoard({
           staffToken: token,
         });
         setActiveSession(detail);
-        setPayAmountCop(detail.balanceCop);
-        setCashReceivedCop(detail.balanceCop);
-        setTipCop(0);
+        const pendingPhys = detail.payments?.find(
+          (p) => p.status === 'INITIATED' && (p.method === 'CASH' || p.method === 'POS_CARD'),
+        );
+        if (pendingPhys) {
+          const nextMethod = pendingPhys.method as 'CASH' | 'POS_CARD';
+          const amt = Math.min(detail.balanceCop, pendingPhys.amountCop);
+          setPayMethod(nextMethod);
+          setPayAmountCop(amt);
+          setTipCop(pendingPhys.tipCop);
+          setCashReceivedCop(amt + pendingPhys.tipCop);
+        } else {
+          setPayAmountCop(detail.balanceCop);
+          setCashReceivedCop(detail.balanceCop);
+          setTipCop(0);
+        }
         setErrMsg(null);
       } catch (err) {
         setErrMsg(err instanceof Error ? err.message : 'No se pudo cargar el folio de la mesa');
@@ -178,12 +205,14 @@ export function ReceptionBoard({
   useEffect(() => {
     if (!socket) return;
     socket.on(SOCKET_EVENTS.TABLE_STATUS_CHANGED, refreshAll);
+    socket.on(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, refreshAll);
     socket.on(SOCKET_EVENTS.ORDER_ROUND_CREATED, refreshAll);
     socket.on(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, refreshAll);
     socket.on(SOCKET_EVENTS.PAYMENT_UPDATED, refreshAll);
     socket.on(SOCKET_EVENTS.WAITER_ASSISTANCE_REQUESTED, refreshAll);
     return () => {
       socket.off(SOCKET_EVENTS.TABLE_STATUS_CHANGED, refreshAll);
+      socket.off(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, refreshAll);
       socket.off(SOCKET_EVENTS.ORDER_ROUND_CREATED, refreshAll);
       socket.off(SOCKET_EVENTS.ORDER_ITEM_STATUS_CHANGED, refreshAll);
       socket.off(SOCKET_EVENTS.PAYMENT_UPDATED, refreshAll);
@@ -552,6 +581,19 @@ export function ReceptionBoard({
                         </span>
                       </div>
                       <p className="mt-0.5 text-xs text-[#6B5E53]">{t.capacity} puestos</p>
+                      {t.status === 'RESERVED' && t.reservations[0] && (
+                        <p className="mt-1.5 rounded-lg bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
+                          Reserva: {t.reservations[0].customerName} ({t.reservations[0].partySize}p)
+                        </p>
+                      )}
+                      {t.status === 'MERGED' && (
+                        <p className="mt-1.5 rounded-lg bg-purple-50 px-2.5 py-1 text-[11px] font-semibold text-purple-800">
+                          Unida a{' '}
+                          {tables.find((m) => m.id === t.mergedIntoTableId)?.number
+                            ? `Mesa ${tables.find((m) => m.id === t.mergedIntoTableId)?.number}`
+                            : 'mesa maestra'}
+                        </p>
+                      )}
 
                       {t.sessions.map((s) => (
                         <button
@@ -605,6 +647,15 @@ export function ReceptionBoard({
                           className="min-h-[40px] flex-1 touch-manipulation rounded-full bg-[#1C1612] py-1.5 font-bold text-white"
                         >
                           Confirmar Limpia
+                        </button>
+                      )}
+                      {t.status === 'MERGED' && (
+                        <button
+                          type="button"
+                          onClick={() => void markClean(t.id)}
+                          className="min-h-[40px] flex-1 touch-manipulation rounded-full border border-purple-300 bg-purple-50 py-1.5 font-bold text-purple-800"
+                        >
+                          Desagrupar
                         </button>
                       )}
                     </div>
@@ -857,6 +908,22 @@ export function ReceptionBoard({
                   </form>
                 )}
 
+                {activeSession.payments?.some(
+                  (p) => p.status === 'INITIATED' || p.status === 'VERIFYING',
+                ) && (
+                  <div className="rounded-2xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-900 space-y-1">
+                    <p className="font-bold">Solicitud de pago desde la mesa:</p>
+                    {activeSession.payments
+                      .filter((p) => p.status === 'INITIATED' || p.status === 'VERIFYING')
+                      .map((p) => (
+                        <p key={p.id}>
+                          • {p.method} · Consumo: {formatCop(p.amountCop)} + Propina:{' '}
+                          {formatCop(p.tipCop)} ({p.status})
+                        </p>
+                      ))}
+                  </div>
+                )}
+
                 {activeSession.balanceCop > 0 && (
                   <form
                     onSubmit={handleConfirmPhysicalPayment}
@@ -935,6 +1002,27 @@ export function ReceptionBoard({
                         </label>
                       </div>
                     )}
+                    {(() => {
+                      const rawDue = Math.max(0, payAmountCop) + Math.max(0, tipCop);
+                      const finalDue =
+                        payMethod === 'CASH' && applyRounding ? roundCashCop(rawDue, 50) : rawDue;
+                      const estChange =
+                        payMethod === 'CASH' ? calculateCashChangeCop(finalDue, cashReceivedCop) : 0;
+                      return (
+                        <div className="rounded-xl border border-[#EFE8DE] bg-[#FAF6F0] px-3 py-2 text-[11px] space-y-0.5">
+                          <div className="flex justify-between font-bold text-[#1C1612]">
+                            <span>Total a cobrar:</span>
+                            <span className="font-mono">{formatCop(finalDue)}</span>
+                          </div>
+                          {payMethod === 'CASH' && (
+                            <div className="flex justify-between text-[#3D6B35] font-semibold">
+                              <span>Devuelta estimada:</span>
+                              <span className="font-mono">{formatCop(estChange)}</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <button
                       type="submit"
                       className="min-h-[46px] w-full touch-manipulation rounded-full bg-[#3D6B35] py-3 font-bold text-white shadow hover:bg-[#31572A]"

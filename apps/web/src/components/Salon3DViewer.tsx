@@ -112,6 +112,7 @@ function InstancedTableTops({
   return (
     <group>
       <instancedMesh
+        key={`tops-${shape}-${filtered.length}`}
         ref={meshRef}
         args={[undefined, undefined, filtered.length]}
         castShadow
@@ -129,6 +130,7 @@ function InstancedTableTops({
       </instancedMesh>
 
       <instancedMesh
+        key={`rings-${shape}-${filtered.length}`}
         ref={statusRingRef}
         args={[undefined, undefined, filtered.length]}
         onClick={handleClick}
@@ -196,13 +198,19 @@ function InstancedPedestalsAndChairs({ tables }: { tables: SalonTable3D[] }) {
   return (
     <group>
       {tables.length > 0 && (
-        <instancedMesh ref={pedestalRef} args={[undefined, undefined, tables.length]} castShadow>
+        <instancedMesh
+          key={`ped-${tables.length}`}
+          ref={pedestalRef}
+          args={[undefined, undefined, tables.length]}
+          castShadow
+        >
           <cylinderGeometry args={[0.08, 0.24, 0.72, 12]} />
           <meshStandardMaterial color="#2b211a" metalness={0.5} roughness={0.4} />
         </instancedMesh>
       )}
       {chairTransforms.length > 0 && (
         <instancedMesh
+          key={`chair-${chairTransforms.length}`}
           ref={chairRef}
           args={[undefined, undefined, chairTransforms.length]}
           castShadow
@@ -357,6 +365,9 @@ export default function Salon3DViewer({
             </span>
             <span className="flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-full bg-[#64748b]" /> Por Limpiar
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-[#7e22ce]" /> Unida
             </span>
           </>
         )}

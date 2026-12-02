@@ -513,6 +513,213 @@ async function main() {
     data: { requirePinApproval: true },
   });
 
+  // Reserva activa para Mesa M4 (tbl_04) para que sea coherente con su estado RESERVED
+  const existingResM4 = await prisma.reservation.findUnique({ where: { id: 'res_demo_m4' } });
+  if (!existingResM4) {
+    const reservedFor = new Date(Date.now() + 30 * 60 * 1000);
+    const expiresAt = new Date(reservedFor.getTime() + 15 * 60 * 1000);
+    await prisma.reservation.create({
+      data: {
+        id: 'res_demo_m4',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableId: 'tbl_04',
+        customerName: 'Valentina Restrepo',
+        customerPhone: '+57 311 456 7890',
+        partySize: 4,
+        reservedFor,
+        expiresAt,
+        status: 'CONFIRMED',
+        notes: 'Mesa cerca de ventana (demo)',
+      },
+    });
+  }
+
+  // Sesión pendiente de pago en Terraza T3 (tbl_09) coherente con su estado PAYMENT_PENDING
+  const existingT3 = await prisma.tableSession.findUnique({ where: { id: 'sess_demo_t3' } });
+  if (!existingT3) {
+    await prisma.tableSession.create({
+      data: {
+        id: 'sess_demo_t3',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableId: 'tbl_09',
+        sessionLabel: 'Principal',
+        visitPin: '5678',
+        requirePinApproval: true,
+        pinApproved: true,
+        status: 'PAYMENT_PENDING',
+        openedByUserId: 'usr_fran_reception',
+        subtotalBaseCop: 65278,
+        impoconsumoCop: 5222,
+        totalCop: 70500,
+        balanceCop: 70500,
+      },
+    });
+    await prisma.orderRound.create({
+      data: {
+        id: 'round_demo_t3_1',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableSessionId: 'sess_demo_t3',
+        roundNumber: 1,
+        idempotencyKey: 'seed-round-t3-1',
+      },
+    });
+    await prisma.orderItem.createMany({
+      data: [
+        {
+          id: 'oi_demo_t3_1',
+          orderRoundId: 'round_demo_t3_1',
+          tableSessionId: 'sess_demo_t3',
+          menuItemId: 'item_costillas',
+          itemName: 'Costillas de Cerdo en Guayaba BBQ',
+          participantAlias: 'Mesa T3',
+          station: 'COCINA_CALIENTE',
+          quantity: 1,
+          unitPriceCop: 56000,
+          modifiersTotalCop: 0,
+          modifiersJson: '[]',
+          taxType: 'IMPOCONSUMO_8',
+          taxIncluded: true,
+          status: 'DELIVERED',
+          readyAt: new Date(Date.now() - 20 * 60 * 1000),
+          deliveredAt: new Date(Date.now() - 15 * 60 * 1000),
+        },
+        {
+          id: 'oi_demo_t3_2',
+          orderRoundId: 'round_demo_t3_1',
+          tableSessionId: 'sess_demo_t3',
+          menuItemId: 'item_limonada_coco',
+          itemName: 'Limonada de Coco Cremosa',
+          participantAlias: 'Mesa T3',
+          station: 'BARRA',
+          quantity: 1,
+          unitPriceCop: 14500,
+          modifiersTotalCop: 0,
+          modifiersJson: '[]',
+          taxType: 'IMPOCONSUMO_8',
+          taxIncluded: true,
+          status: 'DELIVERED',
+          readyAt: new Date(Date.now() - 25 * 60 * 1000),
+          deliveredAt: new Date(Date.now() - 22 * 60 * 1000),
+        },
+      ],
+    });
+    await prisma.paymentTransaction.create({
+      data: {
+        id: 'pay_demo_t3_cash',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableSessionId: 'sess_demo_t3',
+        method: 'CASH',
+        splitMode: 'FULL',
+        amountCop: 70500,
+        tipCop: 6528,
+        status: 'INITIATED',
+        idempotencyKey: 'seed-pay-t3-cash',
+        providerReference: 'CASH-SEED-T3',
+      },
+    });
+  }
+
+  // Sesión histórica cerrada en M5 para alimentar KPIs iniciales y analítica
+  const existingHist = await prisma.tableSession.findUnique({ where: { id: 'sess_demo_hist_m5' } });
+  if (!existingHist) {
+    const openedAt = new Date(Date.now() - 3 * 3600 * 1000);
+    const closedAt = new Date(Date.now() - 2 * 3600 * 1000);
+    await prisma.tableSession.create({
+      data: {
+        id: 'sess_demo_hist_m5',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableId: 'tbl_05',
+        sessionLabel: 'Principal',
+        visitPin: '9012',
+        requirePinApproval: true,
+        pinApproved: true,
+        status: 'CLOSED',
+        openedByUserId: 'usr_fran_reception',
+        openedAt,
+        closedAt,
+        subtotalBaseCop: 62963,
+        impoconsumoCop: 5037,
+        tipCop: 6296,
+        totalCop: 68000,
+        paidCop: 68000,
+        balanceCop: 0,
+      },
+    });
+    await prisma.orderRound.create({
+      data: {
+        id: 'round_demo_hist_1',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableSessionId: 'sess_demo_hist_m5',
+        roundNumber: 1,
+        idempotencyKey: 'seed-round-hist-1',
+        createdAt: openedAt,
+      },
+    });
+    await prisma.orderItem.create({
+      data: {
+        id: 'oi_demo_hist_1',
+        orderRoundId: 'round_demo_hist_1',
+        tableSessionId: 'sess_demo_hist_m5',
+        menuItemId: 'item_lomo_trapo',
+        itemName: 'Lomo al Trapo 320g',
+        participantAlias: 'Mesa M5',
+        station: 'COCINA_CALIENTE',
+        quantity: 1,
+        unitPriceCop: 68000,
+        modifiersTotalCop: 0,
+        modifiersJson: '[]',
+        taxType: 'IMPOCONSUMO_8',
+        taxIncluded: true,
+        status: 'DELIVERED',
+        createdAt: openedAt,
+        readyAt: new Date(openedAt.getTime() + 14 * 60 * 1000),
+        deliveredAt: new Date(openedAt.getTime() + 16 * 60 * 1000),
+      },
+    });
+    await prisma.paymentTransaction.create({
+      data: {
+        id: 'pay_demo_hist_1',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableSessionId: 'sess_demo_hist_m5',
+        method: 'WOMPI_CARD',
+        splitMode: 'FULL',
+        amountCop: 68000,
+        tipCop: 6296,
+        status: 'APPROVED',
+        idempotencyKey: 'seed-pay-hist-1',
+        providerReference: 'GASTRO-SEED-HIST',
+      },
+    });
+    await prisma.electronicInvoice.create({
+      data: {
+        id: 'inv_demo_hist_1',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        tableSessionId: 'sess_demo_hist_m5',
+        docType: 'ELECTRONIC_POS',
+        customerDocType: 'CONSUMIDOR_FINAL',
+        customerDocNumber: '222222222222',
+        customerName: 'Consumidor Final',
+        subtotalBaseCop: 62963,
+        impoconsumoCop: 5037,
+        tipCop: 6296,
+        totalCop: 74296,
+        provider: 'SANDBOX',
+        dianStatus: 'ACCEPTED',
+        invoiceNumber: 'POS-1001',
+        cufeCude: 'CUDE-SANDBOX-SEED-DEMO-HIST-001',
+        pdfUrl: '/api/billing/receipt/sess_demo_hist_m5',
+      },
+    });
+  }
+
   console.log('Seed actualizado con éxito: 14 platos con fotos únicas + usuarios fran@*.com (1234)');
 }
 

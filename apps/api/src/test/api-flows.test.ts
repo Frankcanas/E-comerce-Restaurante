@@ -140,7 +140,7 @@ test('flujo E2E completo: auth RBAC, QR doble candado, carrito optimista, ronda 
     body: JSON.stringify({
       action: 'ADD',
       expectedVersion: 0,
-      menuItemId: 'item_agua',
+      menuItemId: 'item_mojito_lulo',
       quantity: 1,
       participantAlias: 'Sofia',
       modifiers: [],
@@ -327,4 +327,17 @@ test('flujo E2E completo: auth RBAC, QR doble candado, carrito optimista, ronda 
   // Limpiar sesión de prueba en tbl_03
   await prisma.tableSession.delete({ where: { id: guestWithPin.data.sessionId } });
   await prisma.table.update({ where: { id: 'tbl_03' }, data: { status: 'AVAILABLE' } });
+
+  // 15. Verificar validación de capacidad y horario en reservas públicas
+  const invalidCapacity = await apiJson('/api/tables/public-reservations', {
+    method: 'POST',
+    body: JSON.stringify({
+      tableId: 'tbl_03', // capacity = 2
+      customerName: 'Prueba Capacidad',
+      customerPhone: '+57 300 000 0000',
+      partySize: 6,
+      reservedFor: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+    }),
+  });
+  assert.equal(invalidCapacity.status, 400);
 });

@@ -25,6 +25,6 @@
 
 ## 2. Mapa de Documentos Actualizados (`v2`)
 
-1. [01_Idea_Negocio_y_Reglas_Colombia_v2.md](file:///C:/Users/user/Desktop/E-comerce/docs/01_Idea_Negocio_y_Reglas_Colombia_v2.md) — Visión de negocio corregida, máquina de estados de mesas, reglas fiscales/DIAN Colombia, manejo de pagos mixtos y contingencia operativa.
-2. [02_Epicas_e_Historias_de_Usuario_v2.md](file:///C:/Users/user/Desktop/E-comerce/docs/02_Epicas_e_Historias_de_Usuario_v2.md) — Backlog actualizado de **6 Épicas y 26 Historias de Usuario (183 Story Points)** con criterios de aceptación refinados y roadmap alineado por fase.
-3. [03_Arquitectura_Modelo_Datos_y_Contratos_v2.md](file:///C:/Users/user/Desktop/E-comerce/docs/03_Arquitectura_Modelo_Datos_y_Contratos_v2.md) — Arquitectura 3D corregida (`InstancedMesh` + JSON), esquema relacional Multi-Tenant, máquinas de estado, contratos Socket.IO, seguridad de sesiones y operación en cocina.
+1. [01_Idea_Negocio_y_Reglas_Colombia_v2.md](./01_Idea_Negocio_y_Reglas_Colombia_v2.md) — Visión de negocio corregida, máquina de estados de mesas, reglas fiscales/DIAN Colombia, manejo de pagos mixtos y contingencia operativa.
+2. [02_Epicas_e_Historias_de_Usuario_v2.md](./02_Epicas_e_Historias_de_Usuario_v2.md) — Backlog actualizado de **6 Épicas y 26 Historias de Usuario (183 Story Points)** con criterios de aceptación refinados y roadmap alineado por fase.
+3. [03_Arquitectura_Modelo_Datos_y_Contratos_v2.md](./03_Arquitectura_Modelo_Datos_y_Contratos_v2.md) — Arquitectura 3D corregida (`InstancedMesh` + JSON), esquema relacional Multi-Tenant, máquinas de estado, contratos Socket.IO, seguridad de sesiones y operación en cocina.

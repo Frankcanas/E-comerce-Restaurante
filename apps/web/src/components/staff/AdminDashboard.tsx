@@ -144,6 +144,9 @@ export function AdminDashboard({
   } | null>(null);
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
+  const [menuItems, setMenuItems] = useState<
+    Array<{ id: string; name: string; priceCop: number; station: string; isAvailable: boolean }>
+  >([]);
   const [discounts, setDiscounts] = useState<
     Array<{ id: string; name: string; code: string | null; value: number; isHappyHour: boolean }>
   >([]);
@@ -157,13 +160,17 @@ export function AdminDashboard({
 
   const [newItemCat, setNewItemCat] = useState('');
   const [newItemName, setNewItemName] = useState('');
+  const [newItemDesc, setNewItemDesc] = useState('');
   const [newItemPrice, setNewItemPrice] = useState(32000);
   const [newItemTax, setNewItemTax] = useState<TaxType>('IMPOCONSUMO_8');
+  const [newItemTaxIncluded, setNewItemTaxIncluded] = useState(true);
   const [newItemStation, setNewItemStation] = useState<KitchenStation>('COCINA_CALIENTE');
 
   const [discName, setDiscName] = useState('');
   const [discCode, setDiscCode] = useState('');
   const [discValue, setDiscValue] = useState(15);
+  const [hhStart, setHhStart] = useState('16:00');
+  const [hhEnd, setHhEnd] = useState('19:00');
 
   const [wompiCfg, setWompiCfg] = useState<WompiConfigView | null>(null);
   const [wompiEnv, setWompiEnv] = useState<'sandbox' | 'production'>('sandbox');
@@ -184,9 +191,16 @@ export function AdminDashboard({
         apiFetch<AnalyticsDashboard>('/api/analytics/dashboard', { staffToken: token }),
         apiFetch<SalonTable3D[]>('/api/tables', { staffToken: token }),
         apiFetch<InvoiceRow[]>('/api/billing/invoices', { staffToken: token }),
-        apiFetch<{ categories: Array<{ id: string; name: string }> }>(
-          `/api/menu/public?restaurantId=${restaurantId}&branchId=${branchId}`,
-        ),
+        apiFetch<{
+          categories: Array<{ id: string; name: string }>;
+          items: Array<{
+            id: string;
+            name: string;
+            priceCop: number;
+            station: string;
+            isAvailable: boolean;
+          }>;
+        }>(`/api/menu/public?restaurantId=${restaurantId}&branchId=${branchId}`),
         apiFetch<
           Array<{ id: string; name: string; code: string | null; value: number; isHappyHour: boolean }>
         >('/api/menu/discounts', { staffToken: token }),
@@ -196,6 +210,7 @@ export function AdminDashboard({
       setTables(tablesRes);
       setInvoices(invRes);
       setCategories(menuRes.categories);
+      setMenuItems(menuRes.items);
       if (!newItemCat && menuRes.categories[0]) setNewItemCat(menuRes.categories[0].id);
       setDiscounts(discRes);
       setWompiCfg(wompiRes);
@@ -355,18 +370,49 @@ export function AdminDashboard({
         body: JSON.stringify({
           categoryId: newItemCat,
           name: newItemName,
+          description: newItemDesc,
           priceCop: newItemPrice,
           taxType: newItemTax,
-          taxIncluded: true,
+          taxIncluded: newItemTaxIncluded,
           station: newItemStation,
           prepTimeBaseMin: 15,
         }),
       });
       setNewItemName('');
+      setNewItemDesc('');
       setMsg('Plato agregado al menú.');
       await loadAll();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'No se pudo agregar el plato');
+    }
+  };
+
+  const handleToggleItemAvailability = async (id: string, nextAvailable: boolean) => {
+    try {
+      await apiFetch(`/api/menu/${id}/availability`, {
+        method: 'PATCH',
+        staffToken: token,
+        body: JSON.stringify({ isAvailable: nextAvailable }),
+      });
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo actualizar disponibilidad');
+    }
+  };
+
+  const handleDeleteSelectedTable = async () => {
+    if (!selectedTable) return;
+    try {
+      await apiFetch(`/api/tables/${selectedTable.id}`, {
+        method: 'DELETE',
+        staffToken: token,
+      });
+      setSelectedTable(null);
+      setMsg(`Mesa ${selectedTable.number} retirada del salón.`);
+      await loadAll();
+      await fetchAllQrs(qrBaseUrl || undefined);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo eliminar la mesa');
     }
   };
 
@@ -383,8 +429,8 @@ export function AdminDashboard({
           value: discValue,
           isHappyHour: !discCode,
           daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
-          startTime: discCode ? null : '16:00',
-          endTime: discCode ? null : '19:00',
+          startTime: discCode ? null : hhStart,
+          endTime: discCode ? null : hhEnd,
         }),
       });
       setDiscName('');
@@ -506,7 +552,7 @@ export function AdminDashboard({
           <div className="space-y-5">
             <div className="rounded-3xl border border-[#E5DDD2] bg-white p-5 shadow-sm print:hidden">
               <h3 className="font-display text-2xl font-bold">
-                Códigos QR de Mesas (Escanea desde el Teléfono sin PIN ni Registro)
+                Códigos QR de Mesas (Escanea desde el Teléfono · Acceso con PIN de Mesa)
               </h3>
               <p className="mt-1 text-xs text-[#6B5E53]">
                 Tu celular y este computador deben estar en el mismo Wi-Fi. URL local detectada:{' '}
@@ -765,6 +811,16 @@ export function AdminDashboard({
                     >
                       <QrCode className="h-3.5 w-3.5" /> Ver QR
                     </button>
+                    {selectedTable.status !== 'OCCUPIED' &&
+                      selectedTable.status !== 'PAYMENT_PENDING' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSelectedTable()}
+                          className="min-h-[38px] touch-manipulation rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 font-bold text-rose-700"
+                        >
+                          Eliminar
+                        </button>
+                      )}
                   </div>
                 </div>
               )}
@@ -802,14 +858,19 @@ export function AdminDashboard({
                     ))}
                   </select>
                 </div>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={newTableCap}
-                  onChange={(e) => setNewTableCap(Number(e.target.value))}
-                  className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
-                />
+                <div>
+                  <label className="text-[11px] font-semibold text-[#574B40]">
+                    Capacidad (puestos)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={newTableCap}
+                    onChange={(e) => setNewTableCap(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+                  />
+                </div>
                 <button
                   type="submit"
                   className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#A63A14] py-2.5 font-bold text-white"
@@ -844,115 +905,185 @@ export function AdminDashboard({
         )}
 
         {tab === 'MENU' && (
-          <div className="grid gap-5 md:grid-cols-2">
-            <form
-              onSubmit={handleCreateMenuItem}
-              className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm"
-            >
-              <h3 className="font-display text-xl font-bold">Nuevo Plato / Bebida</h3>
-              <select
-                value={newItemCat}
-                onChange={(e) => setNewItemCat(e.target.value)}
-                className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+          <div className="space-y-5">
+            <div className="grid gap-5 md:grid-cols-2">
+              <form
+                onSubmit={handleCreateMenuItem}
+                className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm"
               >
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                required
-                value={newItemName}
-                onChange={(e) => setNewItemName(e.target.value)}
-                placeholder="Nombre del plato"
-                className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
-              />
-              <div className="grid grid-cols-3 gap-2">
-                <input
-                  type="number"
-                  value={newItemPrice}
-                  onChange={(e) => setNewItemPrice(Number(e.target.value))}
-                  placeholder="Precio COP"
-                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 font-mono"
-                />
+                <h3 className="font-display text-xl font-bold">Nuevo Plato / Bebida</h3>
                 <select
-                  value={newItemTax}
-                  onChange={(e) => setNewItemTax(e.target.value as TaxType)}
-                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2 py-2.5"
+                  value={newItemCat}
+                  onChange={(e) => setNewItemCat(e.target.value)}
+                  className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
                 >
-                  {TAX_TYPES.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
                     </option>
                   ))}
                 </select>
-                <select
-                  value={newItemStation}
-                  onChange={(e) => setNewItemStation(e.target.value as KitchenStation)}
-                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2 py-2.5"
-                >
-                  {KITCHEN_STATIONS.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <button
-                type="submit"
-                className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#1C1612] py-2.5 font-bold text-white"
-              >
-                Publicar en Carta
-              </button>
-            </form>
-
-            <div className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm">
-              <h3 className="font-display flex items-center gap-1.5 text-xl font-bold">
-                <Percent className="h-4 w-4 text-[#A63A14]" /> Cupones & Happy Hour
-              </h3>
-              <form onSubmit={handleCreateDiscount} className="space-y-2.5">
                 <input
                   required
-                  value={discName}
-                  onChange={(e) => setDiscName(e.target.value)}
-                  placeholder="Nombre promoción"
+                  value={newItemName}
+                  onChange={(e) => setNewItemName(e.target.value)}
+                  placeholder="Nombre del plato"
                   className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
                 />
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={discCode}
-                    onChange={(e) => setDiscCode(e.target.value)}
-                    placeholder="Código cupón (vacío = Happy Hour)"
-                    className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 uppercase"
-                  />
+                <input
+                  value={newItemDesc}
+                  onChange={(e) => setNewItemDesc(e.target.value)}
+                  placeholder="Descripción breve (opcional)"
+                  className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+                />
+                <div className="grid grid-cols-3 gap-2">
                   <input
                     type="number"
-                    min={1}
-                    max={80}
-                    value={discValue}
-                    onChange={(e) => setDiscValue(Number(e.target.value))}
-                    placeholder="% Descuento"
+                    value={newItemPrice}
+                    onChange={(e) => setNewItemPrice(Number(e.target.value))}
+                    placeholder="Precio COP"
                     className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 font-mono"
                   />
+                  <select
+                    value={newItemTax}
+                    onChange={(e) => setNewItemTax(e.target.value as TaxType)}
+                    className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2 py-2.5"
+                  >
+                    {TAX_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={newItemStation}
+                    onChange={(e) => setNewItemStation(e.target.value as KitchenStation)}
+                    className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2 py-2.5"
+                  >
+                    {KITCHEN_STATIONS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+                <label className="flex items-center gap-2 text-[11px] font-semibold text-[#574B40]">
+                  <input
+                    type="checkbox"
+                    checked={newItemTaxIncluded}
+                    onChange={(e) => setNewItemTaxIncluded(e.target.checked)}
+                  />
+                  Precio al público ya incluye impuesto (Colombia)
+                </label>
                 <button
                   type="submit"
-                  className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#A63A14] py-2.5 font-bold text-white"
+                  className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#1C1612] py-2.5 font-bold text-white"
                 >
-                  Activar Promoción
+                  Publicar en Carta
                 </button>
               </form>
-              <div className="space-y-1.5 border-t border-[#EFE8DE] pt-2.5">
-                {discounts.map((d) => (
-                  <div
-                    key={d.id}
-                    className="flex justify-between rounded-xl border border-[#EFE8DE] bg-[#FAF6F0] px-3.5 py-2"
+
+              <div className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm">
+                <h3 className="font-display flex items-center gap-1.5 text-xl font-bold">
+                  <Percent className="h-4 w-4 text-[#A63A14]" /> Cupones & Happy Hour
+                </h3>
+                <form onSubmit={handleCreateDiscount} className="space-y-2.5">
+                  <input
+                    required
+                    value={discName}
+                    onChange={(e) => setDiscName(e.target.value)}
+                    placeholder="Nombre promoción"
+                    className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={discCode}
+                      onChange={(e) => setDiscCode(e.target.value)}
+                      placeholder="Código cupón (vacío = Happy Hour)"
+                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 uppercase"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={80}
+                      value={discValue}
+                      onChange={(e) => setDiscValue(Number(e.target.value))}
+                      placeholder="% Descuento"
+                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 font-mono"
+                    />
+                  </div>
+                  {!discCode && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[11px] text-[#6B5E53]">Inicio Happy Hour</label>
+                        <input
+                          type="time"
+                          value={hhStart}
+                          onChange={(e) => setHhStart(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-[#6B5E53]">Fin Happy Hour</label>
+                        <input
+                          type="time"
+                          value={hhEnd}
+                          onChange={(e) => setHhEnd(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#A63A14] py-2.5 font-bold text-white"
                   >
-                    <span className="font-bold">{d.name}</span>
-                    <span className="font-mono">
-                      {d.value}% · {d.code ? `Cupón ${d.code}` : 'Happy Hour'}
-                    </span>
+                    Activar Promoción
+                  </button>
+                </form>
+                <div className="space-y-1.5 border-t border-[#EFE8DE] pt-2.5">
+                  {discounts.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex justify-between rounded-xl border border-[#EFE8DE] bg-[#FAF6F0] px-3.5 py-2"
+                    >
+                      <span className="font-bold">{d.name}</span>
+                      <span className="font-mono">
+                        {d.value}% · {d.code ? `Cupón ${d.code}` : 'Happy Hour'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm">
+              <h3 className="font-display text-xl font-bold">
+                Catálogo Activo y Disponibilidad ({menuItems.length} productos)
+              </h3>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {menuItems.map((it) => (
+                  <div
+                    key={it.id}
+                    className="flex items-center justify-between gap-2 rounded-2xl border border-[#EFE8DE] bg-[#FAF6F0]/60 px-3.5 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-bold text-[#1C1612]">{it.name}</p>
+                      <p className="font-mono text-[11px] text-[#6B5E53]">
+                        {formatCop(it.priceCop)} · {it.station.replace('_', ' ')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleItemAvailability(it.id, !it.isAvailable)}
+                      className={`min-h-[34px] shrink-0 touch-manipulation rounded-full px-3 py-1 font-bold ${
+                        it.isAvailable
+                          ? 'bg-emerald-100 text-[#3D6B35]'
+                          : 'bg-rose-100 text-rose-700'
+                      }`}
+                    >
+                      {it.isAvailable ? 'Disponible' : 'Agotado'}
+                    </button>
                   </div>
                 ))}
               </div>
@@ -1001,11 +1132,16 @@ export function AdminDashboard({
                       <button
                         type="button"
                         onClick={async () => {
+                          const reason = window.prompt(
+                            `Motivo obligatorio para emitir Nota Crédito sobre ${inv.invoiceNumber || inv.id}:`,
+                            'Anulación administrativa de comprobante',
+                          );
+                          if (!reason || reason.trim().length < 5) return;
                           await apiFetch(`/api/billing/staff/${inv.id}/credit-note`, {
                             method: 'POST',
                             staffToken: token,
                             body: JSON.stringify({
-                              reason: 'Anulación administrativa de comprobante',
+                              reason: reason.trim(),
                             }),
                           });
                           setMsg('Nota Crédito enviada a DIAN.');

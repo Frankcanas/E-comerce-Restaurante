@@ -50,7 +50,7 @@ npm run db:seed
 | Módulo | URL | Acceso / Rol |
 |---|---|---|
 | Portal Principal | `http://localhost:3000/` | Carta destacada, acceso a mesas QR y panel del equipo |
-| App Comensal QR (Mesa M1) | `http://localhost:3000/m/mesa-01-salon` | Acceso directo sin PIN ni registro; cronómetro en vivo y pago Wompi / físico |
+| App Comensal QR (Mesa M1) | `http://localhost:3000/m/mesa-01-salon` | Acceso con nombre y PIN de mesa (`1234` en demo, sin registro de usuario); cronómetro en vivo y pago Wompi / físico |
 | Salón 3D + Reservas (Web) | `http://localhost:3000/salon` | Público (sin login) |
 | Panel Único del Equipo | `http://localhost:3000/staff` | Un único login que adapta la vista por rol (clave `1234`): |
 | — Recepción, Caja, QR, Admin & Wompi | `/staff` (`fran@recepcion.com` / `1234`) | Gestión de mesas, cobro físico, códigos QR LAN, menú, DIAN y credenciales Wompi |
