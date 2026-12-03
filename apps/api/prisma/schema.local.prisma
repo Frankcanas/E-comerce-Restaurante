@@ -152,6 +152,11 @@ model TableSession {
   paidCop            Int       @default(0)
   balanceCop         Int       @default(0)
   cartVersion        Int       @default(0)
+  desiredDocType           String  @default("ELECTRONIC_POS")
+  desiredCustomerDocType   String  @default("CONSUMIDOR_FINAL")
+  desiredCustomerDocNumber String  @default("222222222222")
+  desiredCustomerName      String  @default("Consumidor Final")
+  desiredCustomerEmail     String?
 
   restaurant Restaurant           @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
   branch     Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
@@ -264,6 +269,8 @@ model OrderItem {
   taxIncluded       Boolean   @default(true)
   status            String    @default("RECEIVED")
   isComplimentary   Boolean   @default(false)
+  isPaid            Boolean   @default(false)
+  paidTransactionId String?
   cancelReason      String?
   cancelledByUserId String?
   createdAt         DateTime  @default(now())
@@ -285,10 +292,12 @@ model PaymentTransaction {
   tableSessionId     String
   method             String
   splitMode          String    @default("FULL")
-  amountCop          Int
-  tipCop             Int       @default(0)
-  cashReceivedCop    Int?
-  changeCop          Int?
+  amountCop             Int
+  tipCop                Int       @default(0)
+  roundingAdjustmentCop Int       @default(0)
+  cashReceivedCop       Int?
+  changeCop             Int?
+  selectedItemIdsJson   String    @default("[]")
   status             String    @default("INITIATED")
   idempotencyKey     String    @unique
   providerReference  String?

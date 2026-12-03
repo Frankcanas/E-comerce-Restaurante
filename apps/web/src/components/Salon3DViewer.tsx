@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Canvas, type ThreeEvent } from '@react-three/fiber';
 import { Html, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
@@ -31,10 +31,19 @@ interface Salon3DViewerProps {
 const STAFF_COLORS: Record<string, string> = {
   AVAILABLE: '#3d6b35',
   RESERVED: '#d97706',
-  OCCUPIED: '#b91c1c',
-  PAYMENT_PENDING: '#1d4ed8',
+  OCCUPIED: '#dc2626',
+  PAYMENT_PENDING: '#2563eb',
   CLEANING: '#64748b',
   MERGED: '#7e22ce',
+};
+
+const STAFF_LABELS: Record<string, string> = {
+  AVAILABLE: 'Libre',
+  RESERVED: 'Reservada',
+  OCCUPIED: 'Ocupada',
+  PAYMENT_PENDING: 'Por pagar',
+  CLEANING: 'Limpieza',
+  MERGED: 'Unida',
 };
 
 const PUBLIC_COLORS: Record<string, string> = {
@@ -44,8 +53,13 @@ const PUBLIC_COLORS: Record<string, string> = {
 };
 
 function getTableColor(table: SalonTable3D, staffMode: boolean): string {
-  if (staffMode) return STAFF_COLORS[table.status] ?? '#a63a14';
+  if (staffMode) return STAFF_COLORS[table.status] ?? '#dc2626';
   return PUBLIC_COLORS[table.publicColor ?? 'RED'] ?? '#a63a14';
+}
+
+function getTableBadgeLabel(table: SalonTable3D, staffMode: boolean): string {
+  if (staffMode) return STAFF_LABELS[table.status] ?? table.status;
+  return table.publicLabel || (table.publicColor === 'GREEN' ? 'Libre' : table.publicColor === 'YELLOW' ? 'Reservada' : 'Ocupada');
 }
 
 function InstancedTableTops({
@@ -68,11 +82,12 @@ function InstancedTableTops({
     [tables, shape],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const mesh = meshRef.current;
     const ring = statusRingRef.current;
     if (!mesh || !ring || filtered.length === 0) return;
 
+    const hadInstanceColor = Boolean(ring.instanceColor);
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
 
@@ -85,8 +100,8 @@ function InstancedTableTops({
       dummy.updateMatrix();
       mesh.setMatrixAt(idx, dummy.matrix);
 
-      // Anillo/centro indicador de disponibilidad sobre la mesa
-      dummy.position.set(t.posX, 0.81, t.posY);
+      // Centro luminoso indicador de disponibilidad sobre la mesa
+      dummy.position.set(t.posX, 0.805, t.posY);
       dummy.scale.set(isSelected ? 1.15 : 1, 1, isSelected ? 1.15 : 1);
       dummy.updateMatrix();
       ring.setMatrixAt(idx, dummy.matrix);
@@ -97,7 +112,12 @@ function InstancedTableTops({
 
     mesh.instanceMatrix.needsUpdate = true;
     ring.instanceMatrix.needsUpdate = true;
-    if (ring.instanceColor) ring.instanceColor.needsUpdate = true;
+    if (ring.instanceColor) {
+      ring.instanceColor.needsUpdate = true;
+      if (!hadInstanceColor && !Array.isArray(ring.material)) {
+        ring.material.needsUpdate = true;
+      }
+    }
   }, [filtered, staffMode, selectedTableId]);
 
   if (filtered.length === 0) return null;
@@ -108,6 +128,24 @@ function InstancedTableTops({
       onSelectTable?.(filtered[e.instanceId]);
     }
   };
+
+  const statusSummary = useMemo(() => {
+    let available = 0;
+    let occupied = 0;
+    let other = 0;
+    for (const t of tables) {
+      if (staffMode) {
+        if (t.status === 'AVAILABLE') available++;
+        else if (t.status === 'OCCUPIED' || t.status === 'PAYMENT_PENDING') occupied++;
+        else other++;
+      } else {
+        if (t.publicColor === 'GREEN') available++;
+        else if (t.publicColor === 'RED') occupied++;
+        else other++;
+      }
+    }
+    return { available, occupied, other };
+  }, [tables, staffMode]);
 
   return (
     <group>
@@ -135,12 +173,8 @@ function InstancedTableTops({
         args={[undefined, undefined, filtered.length]}
         onClick={handleClick}
       >
-        {shape === 'ROUND' ? (
-          <cylinderGeometry args={[0.24, 0.24, 0.03, 20]} />
-        ) : (
-          <cylinderGeometry args={[0.22, 0.22, 0.03, 20]} />
-        )}
-        <meshStandardMaterial roughness={0.3} metalness={0.15} />
+        <cylinderGeometry args={[0.34, 0.34, 0.04, 24]} />
+        <meshStandardMaterial color="#ffffff" roughness={0.25} metalness={0.1} />
       </instancedMesh>
     </group>
   );
@@ -245,6 +279,24 @@ export default function Salon3DViewer({
   onSelectTable,
   staffMode = false,
 }: Salon3DViewerProps) {
+  const statusSummary = useMemo(() => {
+    let available = 0;
+    let occupied = 0;
+    let other = 0;
+    for (const t of tables) {
+      if (staffMode) {
+        if (t.status === 'AVAILABLE') available++;
+        else if (t.status === 'OCCUPIED' || t.status === 'PAYMENT_PENDING') occupied++;
+        else other++;
+      } else {
+        if (t.publicColor === 'GREEN') available++;
+        else if (t.publicColor === 'RED') occupied++;
+        else other++;
+      }
+    }
+    return { available, occupied, other };
+  }, [tables, staffMode]);
+
   return (
     <div className="relative h-[490px] w-full overflow-hidden rounded-3xl border border-[#E8DFD3] bg-[#1C1612] shadow-xl">
       <Canvas shadows dpr={[1, 1.75]} camera={{ position: [0, 11.5, 13.5], fov: 42 }}>
@@ -315,25 +367,38 @@ export default function Salon3DViewer({
           onSelectTable={onSelectTable}
         />
 
-        {tables.map((t) => (
-          <Html
-            key={t.id}
-            position={[t.posX, 1.18, t.posY]}
-            center
-            distanceFactor={14}
-            style={{ pointerEvents: 'none' }}
-          >
-            <div
-              className={`rounded-full px-2 py-0.5 text-[10px] font-bold tracking-wide shadow-md transition ${
-                t.id === selectedTableId
-                  ? 'bg-[#D97706] text-white ring-2 ring-[#FEF3C7]'
-                  : 'bg-[#1C1612]/90 text-[#FAF6F0] border border-white/15'
-              }`}
+        {tables.map((t) => {
+          const statusColor = getTableColor(t, staffMode);
+          const statusLabel = getTableBadgeLabel(t, staffMode);
+          return (
+            <Html
+              key={t.id}
+              position={[t.posX, 1.24, t.posY]}
+              center
+              distanceFactor={14}
+              style={{ pointerEvents: 'none' }}
             >
-              {t.number} · {t.capacity}p
-            </div>
-          </Html>
-        ))}
+              <div
+                className={`flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide shadow-md transition ${
+                  t.id === selectedTableId
+                    ? 'bg-[#D97706] text-white ring-2 ring-[#FEF3C7]'
+                    : 'bg-[#1C1612]/95 text-[#FAF6F0] border'
+                }`}
+                style={{
+                  borderColor: t.id === selectedTableId ? '#FEF3C7' : statusColor,
+                }}
+              >
+                <span
+                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: statusColor }}
+                />
+                <span>
+                  {t.number} · {statusLabel}
+                </span>
+              </div>
+            </Html>
+          );
+        })}
 
         <OrbitControls
           makeDefault
@@ -348,6 +413,16 @@ export default function Salon3DViewer({
         Arrastra para girar · Toca cualquier mesa
       </div>
 
+      <div className="pointer-events-none absolute top-3 right-3 flex items-center gap-2 rounded-full bg-[#1C1612]/85 px-3 py-1 text-[11px] font-bold text-[#FAF6F0] backdrop-blur border border-white/10">
+        <span className="flex items-center gap-1 text-emerald-300">
+          <span className="h-2 w-2 rounded-full bg-[#3d6b35]" /> {statusSummary.available} libres
+        </span>
+        <span className="text-white/30">·</span>
+        <span className="flex items-center gap-1 text-rose-300">
+          <span className="h-2 w-2 rounded-full bg-[#dc2626]" /> {statusSummary.occupied} ocupadas
+        </span>
+      </div>
+
       <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap gap-3 rounded-2xl bg-[#1C1612]/85 px-3.5 py-2 text-xs text-[#FAF6F0] backdrop-blur border border-white/10">
         <span className="flex items-center gap-1.5">
           <span className="h-2.5 w-2.5 rounded-full bg-[#3d6b35]" /> Libre
@@ -356,12 +431,16 @@ export default function Salon3DViewer({
           <span className="h-2.5 w-2.5 rounded-full bg-[#d97706]" /> Reservada
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-[#a63a14]" /> Ocupada
+          <span
+            className="h-2.5 w-2.5 rounded-full"
+            style={{ backgroundColor: staffMode ? '#dc2626' : '#a63a14' }}
+          />{' '}
+          Ocupada
         </span>
         {staffMode && (
           <>
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#1d4ed8]" /> Esperando Pago
+              <span className="h-2.5 w-2.5 rounded-full bg-[#2563eb]" /> Esperando Pago
             </span>
             <span className="flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-full bg-[#64748b]" /> Por Limpiar

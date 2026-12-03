@@ -15,11 +15,14 @@ import {
   QrCode,
   RefreshCw,
   ShieldCheck,
+  Trash2,
+  Users,
   Utensils,
 } from 'lucide-react';
 import {
   formatCop,
   KITCHEN_STATIONS,
+  SOCKET_EVENTS,
   TABLE_SHAPES,
   TAX_TYPES,
   type KitchenStation,
@@ -27,11 +30,12 @@ import {
   type TaxType,
 } from '@gastro-qr/shared';
 import { apiFetch, getApiUrl } from '@/lib/api';
+import { useSocketRoom } from '@/lib/useSocketRoom';
 import type { SalonTable3D } from '@/components/Salon3DViewer';
 
 const Salon3DViewer = dynamic(() => import('@/components/Salon3DViewer'), { ssr: false });
 
-export type AdminTabKey = 'ANALYTICS' | 'FLOOR' | 'QRS' | 'MENU' | 'DIAN' | 'GATEWAY';
+export type AdminTabKey = 'ANALYTICS' | 'FLOOR' | 'QRS' | 'MENU' | 'TEAM' | 'DIAN' | 'GATEWAY';
 
 interface WompiConfigView {
   env: 'sandbox' | 'production';
@@ -65,6 +69,7 @@ interface AnalyticsDashboard {
     totalTipsCop: number;
     cashTipsCop: number;
     digitalTipsCop: number;
+    roundingAdjustmentCop?: number;
   };
   paymentsByMethod: Record<string, { count: number; amountCop: number; tipCop: number }>;
   cancellationsSummary: {
@@ -145,10 +150,28 @@ export function AdminDashboard({
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
   const [menuItems, setMenuItems] = useState<
-    Array<{ id: string; name: string; priceCop: number; station: string; isAvailable: boolean }>
+    Array<{
+      id: string;
+      categoryId: string;
+      name: string;
+      priceCop: number;
+      station: string;
+      isAvailable: boolean;
+      stockQuantity: number | null;
+    }>
   >([]);
   const [discounts, setDiscounts] = useState<
     Array<{ id: string; name: string; code: string | null; value: number; isHappyHour: boolean }>
+  >([]);
+  const [staffUsers, setStaffUsers] = useState<
+    Array<{
+      id: string;
+      name: string;
+      email: string;
+      role: string;
+      active: boolean;
+      hasQuickPin: boolean;
+    }>
   >([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -158,6 +181,8 @@ export function AdminDashboard({
   const [newTableShape, setNewTableShape] = useState<TableShape>('SQUARE');
   const [newTableCap, setNewTableCap] = useState(4);
 
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatStation, setNewCatStation] = useState<KitchenStation>('COCINA_CALIENTE');
   const [newItemCat, setNewItemCat] = useState('');
   const [newItemName, setNewItemName] = useState('');
   const [newItemDesc, setNewItemDesc] = useState('');
@@ -165,6 +190,15 @@ export function AdminDashboard({
   const [newItemTax, setNewItemTax] = useState<TaxType>('IMPOCONSUMO_8');
   const [newItemTaxIncluded, setNewItemTaxIncluded] = useState(true);
   const [newItemStation, setNewItemStation] = useState<KitchenStation>('COCINA_CALIENTE');
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editItemPrice, setEditItemPrice] = useState(0);
+  const [editItemStock, setEditItemStock] = useState<string>('');
+
+  const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffEmail, setNewStaffEmail] = useState('');
+  const [newStaffRole, setNewStaffRole] = useState<'WAITER' | 'KDS' | 'RECEPTION'>('WAITER');
+  const [newStaffPassword, setNewStaffPassword] = useState('1234');
+  const [newStaffPin, setNewStaffPin] = useState('');
 
   const [discName, setDiscName] = useState('');
   const [discCode, setDiscCode] = useState('');
@@ -187,7 +221,7 @@ export function AdminDashboard({
 
   const loadAll = useCallback(async () => {
     try {
-      const [dashRes, tablesRes, invRes, menuRes, discRes, wompiRes] = await Promise.all([
+      const [dashRes, tablesRes, invRes, menuRes, discRes, wompiRes, usersRes] = await Promise.all([
         apiFetch<AnalyticsDashboard>('/api/analytics/dashboard', { staffToken: token }),
         apiFetch<SalonTable3D[]>('/api/tables', { staffToken: token }),
         apiFetch<InvoiceRow[]>('/api/billing/invoices', { staffToken: token }),
@@ -195,32 +229,45 @@ export function AdminDashboard({
           categories: Array<{ id: string; name: string }>;
           items: Array<{
             id: string;
+            categoryId: string;
             name: string;
             priceCop: number;
             station: string;
             isAvailable: boolean;
+            stockQuantity: number | null;
           }>;
         }>(`/api/menu/public?restaurantId=${restaurantId}&branchId=${branchId}`),
         apiFetch<
           Array<{ id: string; name: string; code: string | null; value: number; isHappyHour: boolean }>
         >('/api/menu/discounts', { staffToken: token }),
         apiFetch<WompiConfigView>('/api/payments/staff/wompi-config', { staffToken: token }),
+        apiFetch<
+          Array<{
+            id: string;
+            name: string;
+            email: string;
+            role: string;
+            active: boolean;
+            hasQuickPin: boolean;
+          }>
+        >('/api/auth/users', { staffToken: token }),
       ]);
       setAnalytics(dashRes);
       setTables(tablesRes);
       setInvoices(invRes);
       setCategories(menuRes.categories);
       setMenuItems(menuRes.items);
-      if (!newItemCat && menuRes.categories[0]) setNewItemCat(menuRes.categories[0].id);
+      setNewItemCat((prev) => prev || (menuRes.categories[0]?.id ?? ''));
       setDiscounts(discRes);
       setWompiCfg(wompiRes);
       setWompiEnv(wompiRes.env);
       if (wompiRes.publicKey) setWompiPublicKey(wompiRes.publicKey);
+      setStaffUsers(usersRes);
       setErrMsg(null);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Error cargando panel administrativo');
     }
-  }, [token, restaurantId, branchId, newItemCat]);
+  }, [token, restaurantId, branchId]);
 
   const handleSaveWompiConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -303,6 +350,33 @@ export function AdminDashboard({
     void loadAll();
     void fetchAllQrs();
   }, [loadAll, fetchAllQrs]);
+
+  useEffect(() => {
+    if (tab === 'FLOOR') {
+      void loadAll();
+    }
+  }, [tab, loadAll]);
+
+  const { socket } = useSocketRoom({
+    restaurantId,
+    branchId,
+    channel: 'reception',
+    token,
+    onFallbackPoll: loadAll,
+  });
+
+  useEffect(() => {
+    if (!socket) return;
+    const onTablesUpdate = () => void loadAll();
+    socket.on(SOCKET_EVENTS.TABLE_STATUS_CHANGED, onTablesUpdate);
+    socket.on(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, onTablesUpdate);
+    socket.on(SOCKET_EVENTS.PAYMENT_UPDATED, onTablesUpdate);
+    return () => {
+      socket.off(SOCKET_EVENTS.TABLE_STATUS_CHANGED, onTablesUpdate);
+      socket.off(SOCKET_EVENTS.TABLE_LAYOUT_UPDATED, onTablesUpdate);
+      socket.off(SOCKET_EVENTS.PAYMENT_UPDATED, onTablesUpdate);
+    };
+  }, [socket, loadAll]);
 
   const moveSelectedTable = async (dx: number, dy: number, dRot = 0) => {
     if (!selectedTable) return;
@@ -387,6 +461,109 @@ export function AdminDashboard({
     }
   };
 
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/menu/categories', {
+        method: 'POST',
+        staffToken: token,
+        body: JSON.stringify({
+          name: newCatName,
+          sortOrder: categories.length + 1,
+          defaultStation: newCatStation,
+        }),
+      });
+      setNewCatName('');
+      setMsg('Categoría creada en el menú.');
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo crear la categoría');
+    }
+  };
+
+  const handleSaveMenuItemEdit = async (itemId: string) => {
+    try {
+      const parsedStock =
+        editItemStock.trim() === '' ? null : Math.max(0, Math.round(Number(editItemStock)));
+      await apiFetch(`/api/menu/items/${itemId}`, {
+        method: 'PATCH',
+        staffToken: token,
+        body: JSON.stringify({
+          priceCop: editItemPrice,
+          stockQuantity: Number.isNaN(parsedStock) ? null : parsedStock,
+        }),
+      });
+      setEditingItemId(null);
+      setMsg('Plato actualizado.');
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo actualizar el plato');
+    }
+  };
+
+  const handleDeleteMenuItem = async (itemId: string, name: string) => {
+    try {
+      await apiFetch(`/api/menu/items/${itemId}`, {
+        method: 'DELETE',
+        staffToken: token,
+      });
+      setMsg(`Plato "${name}" retirado del catálogo.`);
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo retirar el plato');
+    }
+  };
+
+  const handleDeleteDiscount = async (id: string) => {
+    try {
+      await apiFetch(`/api/menu/discounts/${id}`, {
+        method: 'DELETE',
+        staffToken: token,
+      });
+      setMsg('Promoción desactivada.');
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo desactivar la promoción');
+    }
+  };
+
+  const handleCreateStaffUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/auth/users', {
+        method: 'POST',
+        staffToken: token,
+        body: JSON.stringify({
+          name: newStaffName,
+          email: newStaffEmail,
+          role: newStaffRole,
+          password: newStaffPassword,
+          ...(newStaffPin.trim() ? { quickPin: newStaffPin.trim() } : {}),
+        }),
+      });
+      setNewStaffName('');
+      setNewStaffEmail('');
+      setNewStaffPin('');
+      setMsg('Empleado registrado en la sede.');
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo crear el empleado');
+    }
+  };
+
+  const handleToggleStaffActive = async (id: string, active: boolean) => {
+    try {
+      await apiFetch(`/api/auth/users/${id}`, {
+        method: 'PATCH',
+        staffToken: token,
+        body: JSON.stringify({ active: !active }),
+      });
+      await loadAll();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo actualizar el empleado');
+    }
+  };
+
   const handleToggleItemAvailability = async (id: string, nextAvailable: boolean) => {
     try {
       await apiFetch(`/api/menu/${id}/availability`, {
@@ -467,50 +644,49 @@ export function AdminDashboard({
       className={`${embedded ? '' : 'min-h-screen bg-[#F4EFEA] p-4'} text-[#1C1612]`}
     >
       <div className="mx-auto max-w-7xl space-y-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[#E5DDD2] bg-white px-5 py-4 shadow-sm print:hidden">
-          <div className="flex items-center gap-3">
-            {!embedded && (
+        {!embedded && (
+          <header className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[#E5DDD2] bg-white px-5 py-4 shadow-sm print:hidden">
+            <div className="flex items-center gap-3">
               <Link
                 href="/"
                 className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-full border border-[#E5DDD2] bg-[#FAF6F0] text-[#574B40]"
               >
                 <ArrowLeft className="h-4 w-4" />
               </Link>
-            )}
-            <div>
-              <h2 className="font-display flex items-center gap-2 text-2xl font-bold leading-none">
-                <Flame className="h-5 w-5 text-[#A63A14]" /> Administración & Códigos QR
-              </h2>
-              <p className="mt-1 text-xs text-[#6B5E53]">Responsable: {userName}</p>
+              <div>
+                <h2 className="font-display flex items-center gap-2 text-2xl font-bold leading-none">
+                  <Flame className="h-5 w-5 text-[#A63A14]" /> Administración & Códigos QR
+                </h2>
+                <p className="mt-1 text-xs text-[#6B5E53]">Responsable: {userName}</p>
+              </div>
             </div>
-          </div>
 
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                ['QRS', 'Códigos QR (Mesas)', QrCode],
-                ['ANALYTICS', 'Analítica', BarChart3],
-                ['FLOOR', 'Editor Salón 3D', LayoutGrid],
-                ['MENU', 'Carta & Promociones', Utensils],
-                ['DIAN', 'Facturación DIAN', FileText],
-                ['GATEWAY', 'Pasarela Wompi', ShieldCheck],
-              ] as const
-            ).map(([k, label, Icon]) => (
-              <button
-                type="button"
-                key={k}
-                onClick={() => setTab(k)}
-                className={`inline-flex min-h-[40px] touch-manipulation items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
-                  tab === k
-                    ? 'bg-[#1C1612] text-[#FAF6F0]'
-                    : 'border border-[#E5DDD2] bg-[#FAF6F0] text-[#574B40]'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-              </button>
-            ))}
-            {!embedded && (
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ['QRS', 'Códigos QR (Mesas)', QrCode],
+                  ['ANALYTICS', 'Analítica', BarChart3],
+                  ['FLOOR', 'Editor Salón 3D', LayoutGrid],
+                  ['MENU', 'Carta & Promociones', Utensils],
+                  ['TEAM', 'Equipo & PINs', Users],
+                  ['DIAN', 'Facturación DIAN', FileText],
+                  ['GATEWAY', 'Pasarela Wompi', ShieldCheck],
+                ] as const
+              ).map(([k, label, Icon]) => (
+                <button
+                  type="button"
+                  key={k}
+                  onClick={() => setTab(k)}
+                  className={`inline-flex min-h-[40px] touch-manipulation items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
+                    tab === k
+                      ? 'bg-[#1C1612] text-[#FAF6F0]'
+                      : 'border border-[#E5DDD2] bg-[#FAF6F0] text-[#574B40]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={logout}
@@ -518,9 +694,36 @@ export function AdminDashboard({
               >
                 Salir
               </button>
-            )}
+            </div>
+          </header>
+        )}
+
+        {embedded && defaultTab === 'ANALYTICS' && (
+          <div className="flex flex-wrap gap-2 print:hidden">
+            {(
+              [
+                ['ANALYTICS', 'Analítica', BarChart3],
+                ['FLOOR', 'Editor Salón 3D', LayoutGrid],
+                ['MENU', 'Carta & Promociones', Utensils],
+                ['DIAN', 'Facturación DIAN', FileText],
+              ] as const
+            ).map(([k, label, Icon]) => (
+              <button
+                type="button"
+                key={k}
+                onClick={() => setTab(k)}
+                className={`inline-flex min-h-[38px] touch-manipulation items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-bold transition ${
+                  tab === k
+                    ? 'bg-[#1C1612] text-[#FAF6F0]'
+                    : 'border border-[#E5DDD2] bg-white text-[#574B40]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {label}
+              </button>
+            ))}
           </div>
-        </header>
+        )}
 
         {msg && (
           <div className="rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-[#3D6B35]">
@@ -677,6 +880,12 @@ export function AdminDashboard({
                   Efectivo: {formatCop(analytics.kpis.cashTipsCop)} · Digital:{' '}
                   {formatCop(analytics.kpis.digitalTipsCop)}
                 </p>
+                {typeof analytics.kpis.roundingAdjustmentCop === 'number' &&
+                  analytics.kpis.roundingAdjustmentCop !== 0 && (
+                    <p className="mt-0.5 text-[10px] text-[#8C7D6F]">
+                      Redondeo efectivo: {formatCop(analytics.kpis.roundingAdjustmentCop)}
+                    </p>
+                  )}
               </div>
               <div className="rounded-3xl border border-[#E5DDD2] bg-white p-5 shadow-sm">
                 <p className="text-xs font-semibold text-[#6B5E53]">Anulaciones & Cortesías</p>
@@ -765,8 +974,9 @@ export function AdminDashboard({
               {selectedTable && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E5DDD2] bg-white p-4 text-xs shadow-sm">
                   <p className="font-bold">
-                    Mesa {selectedTable.number} (X: {selectedTable.posX}, Z: {selectedTable.posY},
-                    Rot: {selectedTable.rotationY}°)
+                    Mesa {selectedTable.number} ·{' '}
+                    <span className="text-[#A63A14]">{selectedTable.status}</span> (X:{' '}
+                    {selectedTable.posX}, Z: {selectedTable.posY}, Rot: {selectedTable.rotationY}°)
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     <button
@@ -907,6 +1117,40 @@ export function AdminDashboard({
         {tab === 'MENU' && (
           <div className="space-y-5">
             <div className="grid gap-5 md:grid-cols-2">
+              <div className="space-y-4">
+              <form
+                onSubmit={handleCreateCategory}
+                className="space-y-2.5 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm"
+              >
+                <h3 className="font-display text-lg font-bold">Nueva Categoría</h3>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    required
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder="Ej. Cocteles de Autor"
+                    className="min-w-[160px] flex-1 rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
+                  />
+                  <select
+                    value={newCatStation}
+                    onChange={(e) => setNewCatStation(e.target.value as KitchenStation)}
+                    className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2.5 py-2"
+                  >
+                    {KITCHEN_STATIONS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    className="min-h-[38px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-1.5 font-bold text-white"
+                  >
+                    Crear
+                  </button>
+                </div>
+              </form>
+
               <form
                 onSubmit={handleCreateMenuItem}
                 className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm"
@@ -982,6 +1226,7 @@ export function AdminDashboard({
                   Publicar en Carta
                 </button>
               </form>
+              </div>
 
               <div className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm">
                 <h3 className="font-display flex items-center gap-1.5 text-xl font-bold">
@@ -1045,12 +1290,22 @@ export function AdminDashboard({
                   {discounts.map((d) => (
                     <div
                       key={d.id}
-                      className="flex justify-between rounded-xl border border-[#EFE8DE] bg-[#FAF6F0] px-3.5 py-2"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[#EFE8DE] bg-[#FAF6F0] px-3.5 py-2"
                     >
                       <span className="font-bold">{d.name}</span>
-                      <span className="font-mono">
-                        {d.value}% · {d.code ? `Cupón ${d.code}` : 'Happy Hour'}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono">
+                          {d.value}% · {d.code ? `Cupón ${d.code}` : 'Happy Hour'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDiscount(d.id)}
+                          className="text-rose-600 hover:text-rose-800"
+                          title="Desactivar promoción"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1065,24 +1320,177 @@ export function AdminDashboard({
                 {menuItems.map((it) => (
                   <div
                     key={it.id}
+                    className="space-y-2 rounded-2xl border border-[#EFE8DE] bg-[#FAF6F0]/60 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate font-bold text-[#1C1612]">{it.name}</p>
+                        <p className="font-mono text-[11px] text-[#6B5E53]">
+                          {formatCop(it.priceCop)} · {it.station.replace('_', ' ')}
+                          {it.stockQuantity !== null ? ` · Stock: ${it.stockQuantity}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleItemAvailability(it.id, !it.isAvailable)}
+                          className={`min-h-[32px] touch-manipulation rounded-full px-2.5 py-1 font-bold ${
+                            it.isAvailable
+                              ? 'bg-emerald-100 text-[#3D6B35]'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {it.isAvailable ? 'Disp.' : 'Agot.'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (editingItemId === it.id) {
+                              setEditingItemId(null);
+                            } else {
+                              setEditingItemId(it.id);
+                              setEditItemPrice(it.priceCop);
+                              setEditItemStock(
+                                it.stockQuantity !== null ? String(it.stockQuantity) : '',
+                              );
+                            }
+                          }}
+                          className="min-h-[32px] rounded-full border border-[#DDD3C5] bg-white px-2.5 py-1 text-[11px] font-bold text-[#1C1612]"
+                        >
+                          Editar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteMenuItem(it.id, it.name)}
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-rose-600 hover:bg-rose-50"
+                          title="Eliminar plato"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {editingItemId === it.id && (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-[#E5DDD2] pt-2">
+                        <input
+                          type="number"
+                          value={editItemPrice}
+                          onChange={(e) => setEditItemPrice(Number(e.target.value))}
+                          className="w-24 rounded-lg border border-[#DDD3C5] bg-white px-2 py-1 font-mono text-[11px]"
+                          placeholder="Precio"
+                        />
+                        <input
+                          type="number"
+                          value={editItemStock}
+                          onChange={(e) => setEditItemStock(e.target.value)}
+                          className="w-20 rounded-lg border border-[#DDD3C5] bg-white px-2 py-1 font-mono text-[11px]"
+                          placeholder="Stock"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveMenuItemEdit(it.id)}
+                          className="rounded-full bg-[#3D6B35] px-3 py-1 text-[11px] font-bold text-white"
+                        >
+                          Guardar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'TEAM' && (
+          <div className="grid gap-5 md:grid-cols-2">
+            <form
+              onSubmit={handleCreateStaffUser}
+              className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm"
+            >
+              <h3 className="font-display flex items-center gap-2 text-xl font-bold">
+                <Users className="h-4 w-4 text-[#A63A14]" /> Registrar Empleado de Sede
+              </h3>
+              <input
+                required
+                value={newStaffName}
+                onChange={(e) => setNewStaffName(e.target.value)}
+                placeholder="Nombre completo"
+                className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+              />
+              <input
+                required
+                type="email"
+                value={newStaffEmail}
+                onChange={(e) => setNewStaffEmail(e.target.value)}
+                placeholder="correo@restaurante.com"
+                className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+              />
+              <div className="grid grid-cols-3 gap-2">
+                <select
+                  value={newStaffRole}
+                  onChange={(e) =>
+                    setNewStaffRole(e.target.value as 'WAITER' | 'KDS' | 'RECEPTION')
+                  }
+                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-2.5 py-2.5"
+                >
+                  <option value="WAITER">Mesero</option>
+                  <option value="KDS">Cocina / Barra</option>
+                  <option value="RECEPTION">Recepción / Caja</option>
+                </select>
+                <input
+                  required
+                  type="password"
+                  value={newStaffPassword}
+                  onChange={(e) => setNewStaffPassword(e.target.value)}
+                  placeholder="Contraseña"
+                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5"
+                />
+                <input
+                  value={newStaffPin}
+                  onChange={(e) => setNewStaffPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="PIN (4-6 díg.)"
+                  className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2.5 font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#A63A14] py-2.5 font-bold text-white"
+              >
+                Crear Cuenta de Equipo
+              </button>
+            </form>
+
+            <div className="space-y-3 rounded-3xl border border-[#E5DDD2] bg-white p-5 text-xs shadow-sm">
+              <h3 className="font-display text-xl font-bold">
+                Equipo Activo ({staffUsers.length})
+              </h3>
+              <div className="space-y-2">
+                {staffUsers.map((u) => (
+                  <div
+                    key={u.id}
                     className="flex items-center justify-between gap-2 rounded-2xl border border-[#EFE8DE] bg-[#FAF6F0]/60 px-3.5 py-2.5"
                   >
-                    <div className="min-w-0">
-                      <p className="truncate font-bold text-[#1C1612]">{it.name}</p>
-                      <p className="font-mono text-[11px] text-[#6B5E53]">
-                        {formatCop(it.priceCop)} · {it.station.replace('_', ' ')}
+                    <div>
+                      <p className="font-bold text-[#1C1612]">
+                        {u.name}{' '}
+                        <span className="ml-1 rounded-full bg-[#1C1612] px-2 py-0.5 text-[10px] text-white">
+                          {u.role}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-[#6B5E53]">
+                        {u.email} {u.hasQuickPin ? '· PIN rápido activo' : ''}
                       </p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => void handleToggleItemAvailability(it.id, !it.isAvailable)}
-                      className={`min-h-[34px] shrink-0 touch-manipulation rounded-full px-3 py-1 font-bold ${
-                        it.isAvailable
+                      onClick={() => void handleToggleStaffActive(u.id, u.active)}
+                      className={`min-h-[34px] rounded-full px-3 py-1 font-bold ${
+                        u.active
                           ? 'bg-emerald-100 text-[#3D6B35]'
                           : 'bg-rose-100 text-rose-700'
                       }`}
                     >
-                      {it.isAvailable ? 'Disponible' : 'Agotado'}
+                      {u.active ? 'Activo' : 'Inactivo'}
                     </button>
                   </div>
                 ))}
@@ -1117,11 +1525,18 @@ export function AdminDashboard({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/billing/staff/${inv.id}/retry`, {
-                            method: 'POST',
-                            staffToken: token,
-                          });
-                          await loadAll();
+                          try {
+                            await apiFetch(`/api/billing/staff/${inv.id}/retry`, {
+                              method: 'POST',
+                              staffToken: token,
+                            });
+                            setMsg('Reintento DIAN enviado.');
+                            await loadAll();
+                          } catch (err) {
+                            setErrMsg(
+                              err instanceof Error ? err.message : 'Error reintentando envío DIAN',
+                            );
+                          }
                         }}
                         className="inline-flex min-h-[38px] touch-manipulation items-center gap-1 rounded-full bg-[#D97706] px-3 py-1.5 font-bold text-white"
                       >
@@ -1137,15 +1552,23 @@ export function AdminDashboard({
                             'Anulación administrativa de comprobante',
                           );
                           if (!reason || reason.trim().length < 5) return;
-                          await apiFetch(`/api/billing/staff/${inv.id}/credit-note`, {
-                            method: 'POST',
-                            staffToken: token,
-                            body: JSON.stringify({
-                              reason: reason.trim(),
-                            }),
-                          });
-                          setMsg('Nota Crédito enviada a DIAN.');
-                          await loadAll();
+                          try {
+                            await apiFetch(`/api/billing/staff/${inv.id}/credit-note`, {
+                              method: 'POST',
+                              staffToken: token,
+                              body: JSON.stringify({
+                                reason: reason.trim(),
+                              }),
+                            });
+                            setMsg('Nota Crédito enviada a DIAN.');
+                            await loadAll();
+                          } catch (err) {
+                            setErrMsg(
+                              err instanceof Error
+                                ? err.message
+                                : 'No se pudo emitir la Nota Crédito',
+                            );
+                          }
                         }}
                         className="min-h-[38px] touch-manipulation rounded-full bg-rose-600 px-3 py-1.5 font-bold text-white"
                       >

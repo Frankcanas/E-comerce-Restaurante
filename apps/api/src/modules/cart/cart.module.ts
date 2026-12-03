@@ -59,71 +59,162 @@ export class CartService {
       notes?: string;
     },
   ) {
-    const current = (await this.cache.getJson<SessionCartState>(this.cartKey(sessionId))) ?? {
-      version: 0,
-      items: [],
-    };
+    return this.cache.withLock(`cart:${sessionId}`, 5000, async () => {
+      const current = (await this.cache.getJson<SessionCartState>(this.cartKey(sessionId))) ?? {
+        version: 0,
+        items: [],
+      };
 
-    if (input.expectedVersion !== current.version) {
-      throw new ConflictException({
-        message: 'El carrito de la mesa cambió por otro integrante. Sincronizando...',
-        currentCart: await this.getCart(sessionId),
-      });
-    }
+      if (input.expectedVersion !== current.version) {
+        throw new ConflictException({
+          message: 'El carrito de la mesa cambió por otro integrante. Sincronizando...',
+          currentCart: await this.getCart(sessionId),
+        });
+      }
 
-    let nextItems: CartItemEntry[] = [...current.items];
+      let nextItems: CartItemEntry[] = [...current.items];
 
-    if (input.action === 'CLEAR') {
-      nextItems = [];
-    } else if (input.action === 'REMOVE') {
-      nextItems = nextItems.filter((it) => it.cartItemId !== input.cartItemId);
-    } else if (input.action === 'UPDATE_QTY') {
-      const qty = input.quantity ?? 1;
-      if (qty <= 0) {
+      if (input.action === 'CLEAR') {
+        nextItems = [];
+      } else if (input.action === 'REMOVE') {
         nextItems = nextItems.filter((it) => it.cartItemId !== input.cartItemId);
-      } else {
-        nextItems = nextItems.map((it) =>
-          it.cartItemId === input.cartItemId ? { ...it, quantity: qty } : it,
+      } else if (input.action === 'UPDATE_QTY') {
+        const target = nextItems.find((it) => it.cartItemId === input.cartItemId);
+        if (!target) {
+          throw new NotFoundException('Ítem no encontrado en el carrito.');
+        }
+        const qty = input.quantity ?? 1;
+        if (qty <= 0) {
+          nextItems = nextItems.filter((it) => it.cartItemId !== input.cartItemId);
+        } else {
+          if (qty > target.quantity) {
+            const menuItem = await this.prisma.menuItem.findFirst({
+              where: { id: target.menuItemId, restaurantId, branchId, active: true },
+            });
+            if (!menuItem || !menuItem.isAvailable) {
+              throw new BadRequestException(`El plato "${target.itemName}" ya no está disponible.`);
+            }
+            if (menuItem.stockQuantity !== null) {
+              const otherQty = nextItems
+                .filter((it) => it.menuItemId === target.menuItemId && it.cartItemId !== target.cartItemId)
+                .reduce((acc, it) => acc + it.quantity, 0);
+              if (otherQty + qty > menuItem.stockQuantity) {
+                throw new BadRequestException(
+                  `Stock insuficiente para "${menuItem.name}". Disponibles: ${Math.max(0, menuItem.stockQuantity - otherQty)}.`,
+                );
+              }
+            }
+          }
+          nextItems = nextItems.map((it) =>
+            it.cartItemId === input.cartItemId ? { ...it, quantity: qty } : it,
+          );
+        }
+      } else if (input.action === 'ADD') {
+        if (!input.menuItemId) throw new BadRequestException('menuItemId es requerido.');
+        const menuItem = await this.prisma.menuItem.findFirst({
+          where: { id: input.menuItemId, restaurantId, branchId, active: true },
+        });
+        if (!menuItem) throw new NotFoundException('Plato no encontrado.');
+        const qty = Math.max(1, input.quantity ?? 1);
+        if (!menuItem.isAvailable || (menuItem.stockQuantity !== null && menuItem.stockQuantity <= 0)) {
+          throw new BadRequestException(`El plato "${menuItem.name}" se encuentra agotado.`);
+        }
+        if (menuItem.stockQuantity !== null) {
+          const alreadyInCart = nextItems
+            .filter((it) => it.menuItemId === menuItem.id)
+            .reduce((acc, it) => acc + it.quantity, 0);
+          if (alreadyInCart + qty > menuItem.stockQuantity) {
+            throw new BadRequestException(
+              `Stock insuficiente para "${menuItem.name}". Disponibles: ${Math.max(0, menuItem.stockQuantity - alreadyInCart)}.`,
+            );
+          }
+        }
+
+        // Validación autoritativa de modificadores contra el catálogo en BD (nunca confiar en precios enviados por el cliente)
+        const catalogGroups = JSON.parse(menuItem.modifiersJson || '[]') as Array<{
+          name: string;
+          required?: boolean;
+          options: Array<{ name: string; extraPriceCop: number }>;
+        }>;
+        const verifiedModifiers: Array<{
+          groupName: string;
+          optionName: string;
+          extraPriceCop: number;
+        }> = [];
+        for (const reqGroup of catalogGroups.filter((g) => g.required)) {
+          const matched = input.modifiers.find((m) => m.groupName === reqGroup.name);
+          if (!matched) {
+            throw new BadRequestException(`Debes seleccionar una opción para "${reqGroup.name}".`);
+          }
+        }
+        for (const chosen of input.modifiers) {
+          const group = catalogGroups.find((g) => g.name === chosen.groupName);
+          if (!group) {
+            throw new BadRequestException(`Grupo de modificador inválido: "${chosen.groupName}".`);
+          }
+          const opt = group.options.find((o) => o.name === chosen.optionName);
+          if (!opt) {
+            throw new BadRequestException(
+              `Opción de modificador inválida: "${chosen.optionName}" en "${chosen.groupName}".`,
+            );
+          }
+          verifiedModifiers.push({
+            groupName: group.name,
+            optionName: opt.name,
+            extraPriceCop: Math.max(0, Math.round(opt.extraPriceCop || 0)),
+          });
+        }
+
+        const modifiersTotalCop = verifiedModifiers.reduce((acc, m) => acc + m.extraPriceCop, 0);
+        const normalizedAlias = (input.participantAlias || 'Invitado').trim() || 'Invitado';
+        const normalizedNotes = input.notes?.trim() || undefined;
+        const modsSignature = JSON.stringify(verifiedModifiers);
+
+        const existingIdx = nextItems.findIndex(
+          (it) =>
+            it.menuItemId === menuItem.id &&
+            it.participantAlias === normalizedAlias &&
+            (it.notes?.trim() || undefined) === normalizedNotes &&
+            JSON.stringify(it.modifiers) === modsSignature,
         );
+
+        if (existingIdx >= 0) {
+          const mergedQty = nextItems[existingIdx].quantity + qty;
+          if (mergedQty > 500) {
+            throw new BadRequestException('La cantidad máxima por línea es 500 unidades.');
+          }
+          nextItems = nextItems.map((it, idx) =>
+            idx === existingIdx ? { ...it, quantity: mergedQty } : it,
+          );
+        } else {
+          nextItems.push({
+            cartItemId: crypto.randomUUID(),
+            menuItemId: menuItem.id,
+            itemName: menuItem.name,
+            participantAlias: normalizedAlias,
+            quantity: qty,
+            unitPriceCop: menuItem.priceCop,
+            modifiersTotalCop,
+            modifiers: verifiedModifiers,
+            notes: normalizedNotes,
+          });
+        }
       }
-    } else if (input.action === 'ADD') {
-      if (!input.menuItemId) throw new BadRequestException('menuItemId es requerido.');
-      const menuItem = await this.prisma.menuItem.findFirst({
-        where: { id: input.menuItemId, restaurantId, branchId, active: true },
-      });
-      if (!menuItem) throw new NotFoundException('Plato no encontrado.');
-      if (!menuItem.isAvailable || (menuItem.stockQuantity !== null && menuItem.stockQuantity <= 0)) {
-        throw new BadRequestException(`El plato "${menuItem.name}" se encuentra agotado.`);
-      }
 
-      const qty = Math.max(1, input.quantity ?? 1);
-      const modifiersTotalCop = input.modifiers.reduce((acc, m) => acc + m.extraPriceCop, 0);
-      nextItems.push({
-        cartItemId: crypto.randomUUID(),
-        menuItemId: menuItem.id,
-        itemName: menuItem.name,
-        participantAlias: input.participantAlias || 'Invitado',
-        quantity: qty,
-        unitPriceCop: menuItem.priceCop,
-        modifiersTotalCop,
-        modifiers: input.modifiers,
-        notes: input.notes,
-      });
-    }
+      const updated: SessionCartState = {
+        version: current.version + 1,
+        items: nextItems,
+      };
 
-    const updated: SessionCartState = {
-      version: current.version + 1,
-      items: nextItems,
-    };
-
-    await this.cache.setJson(this.cartKey(sessionId), updated, 8 * 3600);
-    const subtotalCop = nextItems.reduce(
-      (acc, i) => acc + (i.unitPriceCop + i.modifiersTotalCop) * i.quantity,
-      0,
-    );
-    const payload = { ...updated, subtotalCop };
-    this.realtime.emitCartUpdated(sessionId, payload);
-    return payload;
+      await this.cache.setJson(this.cartKey(sessionId), updated, 8 * 3600);
+      const subtotalCop = nextItems.reduce(
+        (acc, i) => acc + (i.unitPriceCop + i.modifiersTotalCop) * i.quantity,
+        0,
+      );
+      const payload = { ...updated, subtotalCop };
+      this.realtime.emitCartUpdated(sessionId, payload);
+      return payload;
+    });
   }
 
   async resetCartAfterRound(sessionId: string, nextVersion: number) {

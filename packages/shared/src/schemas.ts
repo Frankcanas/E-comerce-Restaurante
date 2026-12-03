@@ -74,8 +74,8 @@ export const cartMutationSchema = z.object({
   expectedVersion: z.number().int().min(0),
   menuItemId: z.string().optional(),
   cartItemId: z.string().optional(),
-  quantity: z.number().int().min(0).max(50).optional(),
-  participantAlias: z.string().min(1).max(30).default('Invitado'),
+  quantity: z.number().int().min(0).max(500).optional(),
+  participantAlias: z.string().min(1).max(30).optional(),
   modifiers: z
     .array(
       z.object({
@@ -107,6 +107,12 @@ export const assistanceRequestSchema = z.object({
   type: z.enum(ASSISTANCE_TYPES),
 });
 
+export const createCategorySchema = z.object({
+  name: z.string().min(2).max(80),
+  sortOrder: z.number().int().min(0).max(999).default(0),
+  defaultStation: z.enum(KITCHEN_STATIONS).default('COCINA_CALIENTE'),
+});
+
 export const createMenuItemSchema = z.object({
   categoryId: z.string().min(1),
   name: z.string().min(2).max(100),
@@ -119,6 +125,37 @@ export const createMenuItemSchema = z.object({
   allergens: z.array(z.string()).default([]),
   imageUrl: z.string().optional(),
   stockQuantity: z.number().int().min(0).nullable().optional(),
+});
+
+export const updateMenuItemSchema = z.object({
+  categoryId: z.string().min(1).optional(),
+  name: z.string().min(2).max(100).optional(),
+  description: z.string().max(400).optional(),
+  priceCop: z.number().int().min(0).optional(),
+  taxType: z.enum(TAX_TYPES).optional(),
+  taxIncluded: z.boolean().optional(),
+  station: z.enum(KITCHEN_STATIONS).optional(),
+  prepTimeBaseMin: z.number().int().min(1).max(180).optional(),
+  allergens: z.array(z.string()).optional(),
+  imageUrl: z.string().optional(),
+  isAvailable: z.boolean().optional(),
+  stockQuantity: z.number().int().min(0).nullable().optional(),
+});
+
+export const createStaffUserSchema = z.object({
+  name: z.string().min(2).max(80),
+  email: z.string().email(),
+  role: z.enum(['RECEPTION', 'KDS', 'WAITER', 'ADMIN']),
+  password: z.string().min(4).max(100),
+  quickPin: z.string().regex(/^\d{4,6}$/).optional(),
+});
+
+export const updateStaffUserSchema = z.object({
+  name: z.string().min(2).max(80).optional(),
+  role: z.enum(['RECEPTION', 'KDS', 'WAITER', 'ADMIN']).optional(),
+  active: z.boolean().optional(),
+  password: z.string().min(4).max(100).optional(),
+  quickPin: z.string().regex(/^\d{4,6}$/).nullable().optional(),
 });
 
 export const createDiscountSchema = z.object({
@@ -139,7 +176,7 @@ export const initiatePaymentSchema = z.object({
   splitMode: z.enum(SPLIT_MODES).default('FULL'),
   splitParts: z.number().int().min(1).max(20).optional(),
   selectedItemIds: z.array(z.string()).optional(),
-  partialAmountCop: z.number().int().min(1000).optional(),
+  partialAmountCop: z.number().int().min(100).optional(),
   tipPercent: z.number().min(0).max(50).optional(),
   customTipCop: z.number().int().min(0).optional(),
   cashReceivedCop: z.number().int().min(0).optional(),

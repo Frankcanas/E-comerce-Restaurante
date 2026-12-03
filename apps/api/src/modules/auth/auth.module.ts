@@ -8,6 +8,9 @@ import {
   Get,
   Injectable,
   Module,
+  NotFoundException,
+  Param,
+  Patch,
   Post,
   UnauthorizedException,
   UseGuards,
@@ -15,12 +18,17 @@ import {
 import { Reflector } from '@nestjs/core';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { loginSchema, pinLoginSchema, type UserRole } from '@gastro-qr/shared';
+import {
+  createStaffUserSchema,
+  loginSchema,
+  pinLoginSchema,
+  updateStaffUserSchema,
+  type UserRole,
+} from '@gastro-qr/shared';
 import { PrismaService } from '../prisma/prisma.service';
-import { CurrentStaff, ROLES_KEY, type StaffJwtPayload } from '../../common/auth.decorators';
-
-const getJwtSecret = () =>
-  process.env.JWT_SECRET || 'gastro_qr_dev_jwt_secret_key_change_in_prod_32';
+import { CurrentStaff, ROLES_KEY, Roles, type StaffJwtPayload } from '../../common/auth.decorators';
+import { getStaffJwtSecret } from '../../common/crypto.util';
+import { RateLimit, RateLimitGuard } from '../../common/rate-limit.guard';
 
 @Injectable()
 export class StaffAuthGuard implements CanActivate {
@@ -37,7 +45,7 @@ export class StaffAuthGuard implements CanActivate {
     }
 
     try {
-      const decoded = jwt.verify(token, getJwtSecret()) as StaffJwtPayload;
+      const decoded = jwt.verify(token, getStaffJwtSecret()) as StaffJwtPayload;
       req.staffUser = decoded;
     } catch {
       throw new UnauthorizedException('Token inválido o expirado.');
@@ -84,6 +92,116 @@ export class AuthService {
     throw new UnauthorizedException('PIN de empleado inválido.');
   }
 
+  async listStaffUsers(restaurantId: string, branchId: string) {
+    return this.prisma.user.findMany({
+      where: { restaurantId, branchId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        active: true,
+        createdAt: true,
+        quickPinHash: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    }).then((rows) =>
+      rows.map(({ quickPinHash, ...rest }) => ({
+        ...rest,
+        hasQuickPin: Boolean(quickPinHash),
+      })),
+    );
+  }
+
+  async createStaffUser(
+    actor: StaffJwtPayload,
+    input: {
+      name: string;
+      email: string;
+      role: 'RECEPTION' | 'KDS' | 'WAITER' | 'ADMIN';
+      password: string;
+      quickPin?: string;
+    },
+  ) {
+    if (actor.role !== 'ADMIN' && input.role === 'ADMIN') {
+      throw new ForbiddenException('Solo un Administrador puede crear cuentas ADMIN.');
+    }
+    const cleanEmail = input.email.trim().toLowerCase();
+    const exists = await this.prisma.user.findUnique({ where: { email: cleanEmail } });
+    if (exists) {
+      throw new BadRequestException('Ya existe un empleado con ese correo.');
+    }
+    const passwordHash = await bcrypt.hash(input.password, 10);
+    const quickPinHash = input.quickPin ? await bcrypt.hash(input.quickPin, 8) : null;
+    const created = await this.prisma.user.create({
+      data: {
+        restaurantId: actor.restaurantId,
+        branchId: actor.branchId,
+        name: input.name.trim(),
+        email: cleanEmail,
+        role: input.role,
+        passwordHash,
+        quickPinHash,
+        active: true,
+      },
+      select: { id: true, name: true, email: true, role: true, active: true, createdAt: true },
+    });
+    return { ...created, hasQuickPin: Boolean(quickPinHash) };
+  }
+
+  async updateStaffUser(
+    actor: StaffJwtPayload,
+    userId: string,
+    input: {
+      name?: string;
+      role?: 'RECEPTION' | 'KDS' | 'WAITER' | 'ADMIN';
+      active?: boolean;
+      password?: string;
+      quickPin?: string | null;
+    },
+  ) {
+    const target = await this.prisma.user.findFirst({
+      where: { id: userId, restaurantId: actor.restaurantId, branchId: actor.branchId },
+    });
+    if (!target) throw new NotFoundException('Empleado no encontrado.');
+    if (actor.role !== 'ADMIN' && (target.role === 'ADMIN' || input.role === 'ADMIN')) {
+      throw new ForbiddenException('Solo un Administrador puede modificar usuarios ADMIN.');
+    }
+    if (target.id === actor.sub && input.active === false) {
+      throw new BadRequestException('No puedes desactivar tu propio usuario.');
+    }
+
+    const passwordHash = input.password ? await bcrypt.hash(input.password, 10) : undefined;
+    const quickPinHash =
+      input.quickPin === undefined
+        ? undefined
+        : input.quickPin === null
+          ? null
+          : await bcrypt.hash(input.quickPin, 8);
+
+    const updated = await this.prisma.user.update({
+      where: { id: target.id },
+      data: {
+        ...(input.name !== undefined ? { name: input.name.trim() } : {}),
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.active !== undefined ? { active: input.active } : {}),
+        ...(passwordHash !== undefined ? { passwordHash } : {}),
+        ...(quickPinHash !== undefined ? { quickPinHash } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        active: true,
+        createdAt: true,
+        quickPinHash: true,
+      },
+    });
+    const { quickPinHash: qp, ...rest } = updated;
+    return { ...rest, hasQuickPin: Boolean(qp) };
+  }
+
   private buildAuthResponse(user: {
     id: string;
     restaurantId: string;
@@ -100,7 +218,7 @@ export class AuthService {
       name: user.name,
       email: user.email,
     };
-    const token = jwt.sign(payload, getJwtSecret(), { expiresIn: '12h' });
+    const token = jwt.sign(payload, getStaffJwtSecret(), { expiresIn: '12h' });
     return {
       accessToken: token,
       user: {
@@ -120,6 +238,8 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @Post('login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit('auth_login', 15, 60)
   async login(@Body() body: unknown) {
     const parsed = loginSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
@@ -127,6 +247,8 @@ export class AuthController {
   }
 
   @Post('pin-login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit('auth_pin_login', 15, 60)
   async pinLogin(@Body() body: unknown) {
     const parsed = pinLoginSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
@@ -141,6 +263,35 @@ export class AuthController {
   @UseGuards(StaffAuthGuard)
   me(@CurrentStaff() user: StaffJwtPayload) {
     return { user };
+  }
+
+  @Get('users')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'RECEPTION')
+  listUsers(@CurrentStaff() user: StaffJwtPayload) {
+    return this.authService.listStaffUsers(user.restaurantId, user.branchId);
+  }
+
+  @Post('users')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'RECEPTION')
+  createUser(@CurrentStaff() user: StaffJwtPayload, @Body() body: unknown) {
+    const parsed = createStaffUserSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+    return this.authService.createStaffUser(user, parsed.data);
+  }
+
+  @Patch('users/:id')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'RECEPTION')
+  updateUser(
+    @CurrentStaff() user: StaffJwtPayload,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const parsed = updateStaffUserSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+    return this.authService.updateStaffUser(user, id, parsed.data);
   }
 }
 

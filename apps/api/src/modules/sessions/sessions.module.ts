@@ -2,6 +2,7 @@ import {
   BadRequestException,
   CanActivate,
   Controller,
+  Delete,
   ExecutionContext,
   ForbiddenException,
   Get,
@@ -19,7 +20,9 @@ import jwt from 'jsonwebtoken';
 import {
   calculateColombianBillSummary,
   calculateItemPrepEta,
-  isHappyHourActive,
+  CONSUMIDOR_FINAL_DOC,
+  CONSUMIDOR_FINAL_NAME,
+  issueInvoiceSchema,
   moveSessionSchema,
   PUBLIC_TABLE_COLOR_MAP,
   verifyTablePinSchema,
@@ -37,9 +40,14 @@ import {
   type StaffJwtPayload,
 } from '../../common/auth.decorators';
 import { AuthModule, StaffAuthGuard } from '../auth/auth.module';
-
-const getGuestSecret = () =>
-  process.env.GUEST_SESSION_SECRET || 'gastro_qr_dev_guest_secret_key_change_in_prod';
+import {
+  generateFourDigitPin,
+  getGuestJwtSecret,
+  getReceiptJwtSecret,
+  resolveWompiCredentials,
+} from '../../common/crypto.util';
+import { findActiveHappyHours, getKitchenQueueByStation } from '../../common/restaurant-helpers';
+import { RateLimit, RateLimitGuard } from '../../common/rate-limit.guard';
 
 @Injectable()
 export class GuestAuthGuard implements CanActivate {
@@ -61,9 +69,14 @@ export class GuestAuthGuard implements CanActivate {
 
     let decoded: GuestSessionJwtPayload;
     try {
-      decoded = jwt.verify(token, getGuestSecret()) as GuestSessionJwtPayload;
+      decoded = jwt.verify(token, getGuestJwtSecret()) as GuestSessionJwtPayload;
     } catch {
       throw new UnauthorizedException('Tu sesión en mesa expiró.');
+    }
+
+    const cancelledByStaff = await this.cache.get(`cancelled_session:${decoded.sessionId}`);
+    if (cancelledByStaff) {
+      throw new UnauthorizedException('Esta cuenta fue eliminada o liberada por recepción.');
     }
 
     const invalidated = await this.cache.get(`revoked_session:${decoded.sessionId}`);
@@ -74,8 +87,14 @@ export class GuestAuthGuard implements CanActivate {
     const session = await this.prisma.tableSession.findUnique({
       where: { id: decoded.sessionId },
     });
-    if (!session || session.status === 'CLOSED' || session.status === 'CANCELLED') {
+    if (!session) {
       throw new UnauthorizedException('La sesión de esta mesa ya no está activa.');
+    }
+    if (session.status === 'CANCELLED') {
+      throw new UnauthorizedException('Esta cuenta fue eliminada o liberada por recepción.');
+    }
+    if (session.status === 'CLOSED') {
+      throw new UnauthorizedException('La cuenta de esta mesa ya fue cerrada.');
     }
 
     req.guestSession = decoded;
@@ -176,17 +195,27 @@ export class SessionsService {
             status: { in: ['OPEN', 'PAYMENT_PENDING'] },
           },
         })
-      : await this.prisma.tableSession.findFirst({
-          where: {
-            tableId,
-            status: { in: ['OPEN', 'PAYMENT_PENDING'] },
-          },
-          orderBy: { openedAt: 'asc' },
-        });
+      : null;
+
+    if (!targetSession) {
+      const openSessions = await this.prisma.tableSession.findMany({
+        where: {
+          tableId,
+          status: { in: ['OPEN', 'PAYMENT_PENDING'] },
+        },
+        orderBy: { openedAt: 'asc' },
+      });
+      if (input.visitPin && openSessions.length > 1) {
+        targetSession =
+          openSessions.find((s) => s.visitPin === input.visitPin) ?? openSessions[0] ?? null;
+      } else {
+        targetSession = openSessions[0] ?? null;
+      }
+    }
 
     if (!targetSession) {
       // Si no hay sesión abierta, crear sesión pendiente de validación por recepción (o auto-abierta si branch no exige PIN)
-      const visitPin = String(Math.floor(1000 + Math.random() * 9000));
+      const visitPin = generateFourDigitPin();
       const requirePin = resolved.branch.requireSessionPin;
 
       targetSession = await this.prisma.tableSession.create({
@@ -305,14 +334,31 @@ export class SessionsService {
       deviceId,
     };
 
-    const guestToken = jwt.sign(payload, getGuestSecret(), { expiresIn: '8h' });
+    const guestToken = jwt.sign(payload, getGuestJwtSecret(), { expiresIn: '8h' });
     return {
       validated: true,
       pendingReceptionApproval: false,
       guestToken,
+      receiptToken: this.signReceiptToken(sessionId),
       sessionId,
       alias: payload.alias,
     };
+  }
+
+  signReceiptToken(sessionId: string): string {
+    return jwt.sign({ sessionId, scope: 'receipt' }, getReceiptJwtSecret(), { expiresIn: '24h' });
+  }
+
+  verifyReceiptToken(token: string, sessionId: string): boolean {
+    try {
+      const decoded = jwt.verify(token, getReceiptJwtSecret()) as {
+        sessionId?: string;
+        scope?: string;
+      };
+      return decoded.scope === 'receipt' && decoded.sessionId === sessionId;
+    } catch {
+      return false;
+    }
   }
 
   async staffOpenSession(
@@ -342,7 +388,7 @@ export class SessionsService {
     }
 
     const usePin = requirePinApproval ?? branch?.requireSessionPin ?? true;
-    const visitPin = String(Math.floor(1000 + Math.random() * 9000));
+    const visitPin = generateFourDigitPin();
     const session = await this.prisma.tableSession.create({
       data: {
         restaurantId,
@@ -402,25 +448,62 @@ export class SessionsService {
     return updated;
   }
 
-  async rejectPendingSession(
+  async cancelEmptySession(
     restaurantId: string,
     branchId: string,
     sessionId: string,
+    actorUserId?: string,
+    actorRole?: string,
   ) {
     const session = await this.prisma.tableSession.findFirst({
       where: { id: sessionId, restaurantId, branchId },
-      include: { items: true },
+      include: { items: true, payments: true },
     });
     if (!session) throw new NotFoundException('Sesión no encontrada.');
-    if (session.items.length > 0) {
-      throw new BadRequestException('La mesa ya tiene consumos registrados.');
+    if (session.status === 'CLOSED' || session.status === 'CANCELLED') {
+      throw new BadRequestException('Esta cuenta ya fue cerrada o eliminada.');
     }
 
-    await this.prisma.tableSession.update({
-      where: { id: session.id },
-      data: { status: 'CANCELLED', closedAt: new Date() },
-    });
+    const hasActiveItems = session.items.some((it) => it.status !== 'CANCELLED');
+    const hasApprovedPayments = session.payments.some((p) => p.status === 'APPROVED');
+    if (hasActiveItems || hasApprovedPayments) {
+      throw new BadRequestException(
+        'La cuenta tiene pedidos activos o pagos aprobados. Anula los ítems o cobra la cuenta antes de cerrarla.',
+      );
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.paymentTransaction.updateMany({
+        where: { tableSessionId: session.id, status: { in: ['INITIATED', 'VERIFYING'] } },
+        data: { status: 'EXPIRED' },
+      }),
+      this.prisma.tableSession.update({
+        where: { id: session.id },
+        data: { status: 'CANCELLED', closedAt: new Date() },
+      }),
+    ]);
+
+    await this.cache.del(`cart:${session.id}`);
+    await this.cache.set(`cancelled_session:${session.id}`, '1', 3600 * 12);
     await this.cache.set(`revoked_session:${session.id}`, '1', 3600 * 12);
+
+    if (actorUserId && actorRole) {
+      await this.audit.record({
+        restaurantId,
+        branchId,
+        actorUserId,
+        actorRole,
+        action: 'SESSION_CANCELLED_EMPTY',
+        entityType: 'TableSession',
+        entityId: session.id,
+        metadata: { tableId: session.tableId, sessionLabel: session.sessionLabel },
+      });
+    }
+
+    this.realtime.emitPaymentUpdated(restaurantId, branchId, session.id, {
+      sessionId: session.id,
+      cancelled: true,
+    });
 
     const remainingOpen = await this.prisma.tableSession.count({
       where: {
@@ -429,18 +512,39 @@ export class SessionsService {
       },
     });
     if (remainingOpen === 0) {
-      await this.prisma.table.update({
-        where: { id: session.tableId },
-        data: { status: 'AVAILABLE' },
-      });
+      await this.prisma.$transaction([
+        this.prisma.table.update({
+          where: { id: session.tableId },
+          data: { status: 'AVAILABLE' },
+        }),
+        this.prisma.table.updateMany({
+          where: { mergedIntoTableId: session.tableId, status: 'MERGED' },
+          data: { status: 'AVAILABLE', mergedIntoTableId: null },
+        }),
+      ]);
       this.realtime.emitTableStatus(restaurantId, branchId, {
         tableId: session.tableId,
         status: 'AVAILABLE',
         publicColor: 'GREEN',
         publicLabel: 'Libre',
       });
+    } else {
+      const stillPendingPay = await this.prisma.tableSession.count({
+        where: { tableId: session.tableId, status: 'PAYMENT_PENDING' },
+      });
+      const nextStatus: TableStatus = stillPendingPay > 0 ? 'PAYMENT_PENDING' : 'OCCUPIED';
+      await this.prisma.table.update({
+        where: { id: session.tableId },
+        data: { status: nextStatus },
+      });
+      this.realtime.emitTableStatus(restaurantId, branchId, {
+        tableId: session.tableId,
+        status: nextStatus,
+        publicColor: 'RED',
+        publicLabel: 'Ocupada',
+      });
     }
-    return { ok: true };
+    return { ok: true, tableFreed: remainingOpen === 0 };
   }
 
   async resetPinAndUnblock(
@@ -455,7 +559,7 @@ export class SessionsService {
     if (!session) throw new NotFoundException('Sesión no encontrada.');
     await this.cache.del(`pin_attempts:${session.tableId}`);
     if (regenerate) {
-      const nextPin = String(Math.floor(1000 + Math.random() * 9000));
+      const nextPin = generateFourDigitPin();
       return this.prisma.tableSession.update({
         where: { id: session.id },
         data: { visitPin: nextPin },
@@ -572,30 +676,20 @@ export class SessionsService {
       }
     } else {
       // Buscar Happy Hour automático vigente si no hay cupón explícito
-      const happyHours = await this.prisma.discountRule.findMany({
-        where: {
-          restaurantId: session.restaurantId,
-          branchId: session.branchId,
-          isHappyHour: true,
-          active: true,
-        },
-      });
-      for (const hh of happyHours) {
-        const days = JSON.parse(hh.daysOfWeekJson || '[]') as number[];
-        if (
-          hh.startTime &&
-          hh.endTime &&
-          isHappyHourActive({ daysOfWeek: days, startTime: hh.startTime, endTime: hh.endTime })
-        ) {
-          discountRule = {
-            id: hh.id,
-            code: hh.code,
-            type: hh.type as 'PERCENT' | 'FIXED_AMOUNT',
-            value: hh.value,
-            maxDiscountCop: hh.maxDiscountCop,
-          };
-          break;
-        }
+      const activeHhs = await findActiveHappyHours(
+        this.prisma,
+        session.restaurantId,
+        session.branchId,
+      );
+      const hh = activeHhs[0];
+      if (hh) {
+        discountRule = {
+          id: hh.id,
+          code: hh.code,
+          type: hh.type as 'PERCENT' | 'FIXED_AMOUNT',
+          value: hh.value,
+          maxDiscountCop: hh.maxDiscountCop,
+        };
       }
     }
 
@@ -694,34 +788,35 @@ export class SessionsService {
       where: { id: sessionId },
       include: {
         table: true,
+        restaurant: {
+          select: {
+            wompiEnv: true,
+            wompiPublicKey: true,
+            wompiPrivateKey: true,
+            wompiIntegritySecret: true,
+            wompiEventsSecret: true,
+          },
+        },
         rounds: { orderBy: { roundNumber: 'asc' } },
         items: { orderBy: { createdAt: 'asc' } },
         payments: { orderBy: { createdAt: 'desc' } },
-        invoices: { orderBy: { createdAt: 'desc' } },
+        invoices: {
+          where: { docType: { in: ['ELECTRONIC_POS', 'FEV'] } },
+          orderBy: { createdAt: 'desc' },
+        },
       },
     });
     if (!session) throw new NotFoundException('Sesión no encontrada.');
 
-    const [menuItems, activeKitchenItems] = await Promise.all([
+    const [menuItems, queueByStation] = await Promise.all([
       this.prisma.menuItem.findMany({
         where: { restaurantId: session.restaurantId, branchId: session.branchId, active: true },
         select: { id: true, prepTimeBaseMin: true },
       }),
-      this.prisma.orderItem.groupBy({
-        by: ['station'],
-        where: {
-          tableSession: { restaurantId: session.restaurantId, branchId: session.branchId },
-          status: { in: ['RECEIVED', 'PREPARING'] },
-        },
-        _count: { _all: true },
-      }),
+      getKitchenQueueByStation(this.prisma, session.restaurantId, session.branchId),
     ]);
 
     const prepMap = new Map(menuItems.map((m) => [m.id, m.prepTimeBaseMin]));
-    const queueByStation: Record<string, number> = {};
-    for (const row of activeKitchenItems) {
-      queueByStation[row.station] = row._count._all;
-    }
 
     const enrichedItems = session.items.map((it) => {
       const prepTimeTargetMin = prepMap.get(it.menuItemId) ?? 15;
@@ -791,52 +886,121 @@ export class SessionsService {
       .filter((p) => p.status === 'VERIFYING')
       .reduce((acc, p) => acc + p.amountCop, 0);
 
+    const wompiCfg = resolveWompiCredentials(session.restaurant);
+    const { restaurant: _rest, ...sessionData } = session;
+
     return {
-      ...session,
+      ...sessionData,
       rounds: enrichedRounds,
       items: enrichedItems,
       serverNowIso: new Date().toISOString(),
       verifyingReservedCop,
       availableToPayCop: Math.max(0, session.balanceCop - verifyingReservedCop),
+      wompiConfigured: wompiCfg.isRealConfigured,
+      wompiEnv: wompiCfg.env,
+      receiptToken: this.signReceiptToken(session.id),
     };
   }
 
   async applyCoupon(sessionId: string, couponCode: string) {
+    return this.cache.withLock(`coupon:${sessionId}`, 5000, async () => {
+      const session = await this.prisma.tableSession.findUnique({ where: { id: sessionId } });
+      if (!session || session.status === 'CLOSED' || session.status === 'CANCELLED') {
+        throw new NotFoundException('Sesión activa no encontrada.');
+      }
+      const cleanCode = couponCode.trim().toUpperCase();
+      const rule = await this.prisma.discountRule.findFirst({
+        where: {
+          restaurantId: session.restaurantId,
+          branchId: session.branchId,
+          code: cleanCode,
+          active: true,
+        },
+      });
+      if (!rule) {
+        throw new BadRequestException('Cupón inválido o expirado.');
+      }
+      if (rule.expiresAt && rule.expiresAt < new Date()) {
+        throw new BadRequestException('El cupón ya venció.');
+      }
+
+      if (session.discountId !== rule.id) {
+        await this.prisma.$transaction(async (tx) => {
+          const incremented = await tx.discountRule.updateMany({
+            where: {
+              id: rule.id,
+              active: true,
+              ...(rule.maxUses !== null ? { usedCount: { lt: rule.maxUses } } : {}),
+            },
+            data: { usedCount: { increment: 1 } },
+          });
+          if (incremented.count === 0) {
+            throw new BadRequestException('El cupón alcanzó su límite de usos.');
+          }
+          if (session.discountId) {
+            await tx.discountRule.updateMany({
+              where: { id: session.discountId, usedCount: { gt: 0 } },
+              data: { usedCount: { decrement: 1 } },
+            });
+          }
+          await tx.tableSession.update({
+            where: { id: session.id },
+            data: { discountId: rule.id, discountCode: cleanCode },
+          });
+        });
+      }
+
+      return this.getSessionSummary(session.id);
+    });
+  }
+
+  async removeCoupon(sessionId: string) {
+    return this.cache.withLock(`coupon:${sessionId}`, 5000, async () => {
+      const session = await this.prisma.tableSession.findUnique({ where: { id: sessionId } });
+      if (!session || session.status === 'CLOSED' || session.status === 'CANCELLED') {
+        throw new NotFoundException('Sesión activa no encontrada.');
+      }
+      if (session.discountId) {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.discountRule.updateMany({
+            where: { id: session.discountId!, usedCount: { gt: 0 } },
+            data: { usedCount: { decrement: 1 } },
+          });
+          await tx.tableSession.update({
+            where: { id: session.id },
+            data: { discountId: null, discountCode: null },
+          });
+        });
+      }
+      return this.getSessionSummary(session.id);
+    });
+  }
+
+  async setBillingPreferences(
+    sessionId: string,
+    input: {
+      docType: 'ELECTRONIC_POS' | 'FEV' | 'CREDIT_NOTE';
+      customerDocType: string;
+      customerDocNumber: string;
+      customerName: string;
+      customerEmail?: string;
+    },
+  ) {
     const session = await this.prisma.tableSession.findUnique({ where: { id: sessionId } });
-    if (!session || session.status === 'CLOSED') {
+    if (!session || session.status === 'CLOSED' || session.status === 'CANCELLED') {
       throw new NotFoundException('Sesión activa no encontrada.');
     }
-    const cleanCode = couponCode.trim().toUpperCase();
-    const rule = await this.prisma.discountRule.findFirst({
-      where: {
-        restaurantId: session.restaurantId,
-        branchId: session.branchId,
-        code: cleanCode,
-        active: true,
+
+    await this.prisma.tableSession.update({
+      where: { id: session.id },
+      data: {
+        desiredDocType: input.docType === 'FEV' ? 'FEV' : 'ELECTRONIC_POS',
+        desiredCustomerDocType: input.customerDocType || 'CONSUMIDOR_FINAL',
+        desiredCustomerDocNumber: input.customerDocNumber?.trim() || CONSUMIDOR_FINAL_DOC,
+        desiredCustomerName: input.customerName?.trim() || CONSUMIDOR_FINAL_NAME,
+        desiredCustomerEmail: input.customerEmail?.trim() || null,
       },
     });
-    if (!rule) {
-      throw new BadRequestException('Cupón inválido o expirado.');
-    }
-    if (rule.expiresAt && rule.expiresAt < new Date()) {
-      throw new BadRequestException('El cupón ya venció.');
-    }
-    if (rule.maxUses && rule.usedCount >= rule.maxUses) {
-      throw new BadRequestException('El cupón alcanzó su límite de usos.');
-    }
-
-    if (session.discountId !== rule.id) {
-      await this.prisma.$transaction([
-        this.prisma.tableSession.update({
-          where: { id: session.id },
-          data: { discountId: rule.id, discountCode: cleanCode },
-        }),
-        this.prisma.discountRule.update({
-          where: { id: rule.id },
-          data: { usedCount: { increment: 1 } },
-        }),
-      ]);
-    }
 
     return this.getSessionSummary(session.id);
   }
@@ -852,6 +1016,8 @@ export class SessionsController {
   }
 
   @Post('guest-enter')
+  @UseGuards(RateLimitGuard)
+  @RateLimit('guest_enter', 25, 60)
   guestEnter(@Body() body: unknown) {
     const parsed = verifyTablePinSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
@@ -888,6 +1054,23 @@ export class SessionsController {
     return this.sessionsService.applyCoupon(guest.sessionId, body.code);
   }
 
+  @Delete('guest/coupon')
+  @UseGuards(GuestAuthGuard)
+  removeGuestCoupon(@CurrentGuest() guest: GuestSessionJwtPayload) {
+    return this.sessionsService.removeCoupon(guest.sessionId);
+  }
+
+  @Post('guest/billing-preferences')
+  @UseGuards(GuestAuthGuard)
+  setGuestBillingPreferences(
+    @CurrentGuest() guest: GuestSessionJwtPayload,
+    @Body() body: unknown,
+  ) {
+    const parsed = issueInvoiceSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+    return this.sessionsService.setBillingPreferences(guest.sessionId, parsed.data);
+  }
+
   @Post('staff/open/:tableId')
   @UseGuards(StaffAuthGuard)
   @Roles('ADMIN', 'RECEPTION')
@@ -911,10 +1094,28 @@ export class SessionsController {
   @UseGuards(StaffAuthGuard)
   @Roles('ADMIN', 'RECEPTION')
   rejectPending(@CurrentStaff() user: StaffJwtPayload, @Param('sessionId') sessionId: string) {
-    return this.sessionsService.rejectPendingSession(
+    return this.sessionsService.cancelEmptySession(
       user.restaurantId,
       user.branchId,
       sessionId,
+      user.sub,
+      user.role,
+    );
+  }
+
+  @Delete('staff/:sessionId')
+  @UseGuards(StaffAuthGuard)
+  @Roles('ADMIN', 'RECEPTION')
+  deleteEmptySession(
+    @CurrentStaff() user: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.sessionsService.cancelEmptySession(
+      user.restaurantId,
+      user.branchId,
+      sessionId,
+      user.sub,
+      user.role,
     );
   }
 

@@ -10,6 +10,7 @@ export function useSocketRoom(params: {
   channel: 'reception' | 'kds' | 'waiters' | 'public_map' | 'session';
   station?: string;
   sessionId?: string | null;
+  token?: string | null;
   enabled?: boolean;
   onFallbackPoll?: () => void;
 }) {
@@ -22,11 +23,13 @@ export function useSocketRoom(params: {
   useEffect(() => {
     if (params.enabled === false) return;
     if (params.channel === 'session' && !params.sessionId) return;
+    if (params.channel !== 'public_map' && !params.token) return;
 
     const s = io(getWsUrl(), {
       transports: ['polling', 'websocket'],
       reconnection: true,
       reconnectionDelay: 1500,
+      auth: params.token ? { token: params.token } : undefined,
     });
 
     const join = () => {
@@ -36,6 +39,7 @@ export function useSocketRoom(params: {
         channel: params.channel,
         station: params.station,
         sessionId: params.sessionId ?? undefined,
+        token: params.token ?? undefined,
       });
     };
 
@@ -65,11 +69,12 @@ export function useSocketRoom(params: {
     params.channel,
     params.station,
     params.sessionId,
+    params.token,
     params.enabled,
   ]);
 
   useEffect(() => {
-    if (connected) {
+    if (connected || params.enabled === false) {
       setDisconnectedSeconds(0);
       return;
     }
@@ -77,7 +82,7 @@ export function useSocketRoom(params: {
       setDisconnectedSeconds((prev) => prev + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, [connected]);
+  }, [connected, params.enabled]);
 
   // Respaldo automático HTTP polling cada 4s si WebSocket no conecta (ej. firewall en celular)
   useEffect(() => {

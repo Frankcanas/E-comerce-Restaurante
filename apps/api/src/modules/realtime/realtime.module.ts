@@ -11,14 +11,23 @@ import {
 import type { Server, Socket } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
+import jwt from 'jsonwebtoken';
 import { SOCKET_EVENTS, socketRoomFor } from '@gastro-qr/shared';
 import { CacheStoreService } from './cache-store.service';
+import type { GuestSessionJwtPayload, StaffJwtPayload } from '../../common/auth.decorators';
+import { getGuestJwtSecret, getStaffJwtSecret, isAllowedCorsOrigin } from '../../common/crypto.util';
+import { RateLimitGuard } from '../../common/rate-limit.guard';
 
 export { CacheStoreService, type CartItemEntry, type SessionCartState } from './cache-store.service';
 
 @WebSocketGateway({
   cors: {
-    origin: true,
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
+      callback(null, isAllowedCorsOrigin(origin));
+    },
     credentials: true,
   },
   transports: ['websocket', 'polling'],
@@ -61,27 +70,94 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection {
       channel: 'reception' | 'kds' | 'waiters' | 'public_map' | 'session';
       station?: string;
       sessionId?: string;
+      token?: string;
     },
   ) {
     if (!payload?.restaurantId || !payload?.branchId) return { ok: false };
 
-    let room = '';
-    if (payload.channel === 'reception') {
-      room = socketRoomFor.reception(payload.restaurantId, payload.branchId);
-    } else if (payload.channel === 'kds') {
-      room = socketRoomFor.kds(payload.restaurantId, payload.branchId, payload.station ?? 'ALL');
-    } else if (payload.channel === 'waiters') {
-      room = socketRoomFor.waiters(payload.restaurantId, payload.branchId);
-    } else if (payload.channel === 'public_map') {
-      room = socketRoomFor.publicMap(payload.restaurantId, payload.branchId);
-    } else if (payload.channel === 'session' && payload.sessionId) {
-      room = socketRoomFor.session(payload.sessionId);
-    }
-
-    if (room) {
+    if (payload.channel === 'public_map') {
+      const room = socketRoomFor.publicMap(payload.restaurantId, payload.branchId);
       void client.join(room);
       return { ok: true, room };
     }
+
+    const authToken =
+      payload.token ||
+      (typeof client.handshake.auth?.token === 'string' ? client.handshake.auth.token : undefined);
+
+    if (!authToken) {
+      return { ok: false, error: 'Autenticación requerida para esta sala.' };
+    }
+
+    let staff: StaffJwtPayload | null = null;
+    try {
+      staff = jwt.verify(authToken, getStaffJwtSecret()) as StaffJwtPayload;
+    } catch {
+      staff = null;
+    }
+
+    if (
+      payload.channel === 'reception' ||
+      payload.channel === 'kds' ||
+      payload.channel === 'waiters'
+    ) {
+      if (
+        !staff ||
+        staff.restaurantId !== payload.restaurantId ||
+        staff.branchId !== payload.branchId
+      ) {
+        return { ok: false, error: 'Token de personal inválido.' };
+      }
+      if (payload.channel === 'reception' && staff.role !== 'ADMIN' && staff.role !== 'RECEPTION') {
+        return { ok: false, error: 'Rol no autorizado para Recepción.' };
+      }
+      if (
+        payload.channel === 'kds' &&
+        staff.role !== 'ADMIN' &&
+        staff.role !== 'RECEPTION' &&
+        staff.role !== 'KDS'
+      ) {
+        return { ok: false, error: 'Rol no autorizado para KDS.' };
+      }
+      if (
+        payload.channel === 'waiters' &&
+        staff.role !== 'ADMIN' &&
+        staff.role !== 'RECEPTION' &&
+        staff.role !== 'WAITER'
+      ) {
+        return { ok: false, error: 'Rol no autorizado para Meseros.' };
+      }
+
+      const room =
+        payload.channel === 'reception'
+          ? socketRoomFor.reception(payload.restaurantId, payload.branchId)
+          : payload.channel === 'kds'
+            ? socketRoomFor.kds(payload.restaurantId, payload.branchId, payload.station ?? 'ALL')
+            : socketRoomFor.waiters(payload.restaurantId, payload.branchId);
+
+      void client.join(room);
+      return { ok: true, room };
+    }
+
+    if (payload.channel === 'session' && payload.sessionId) {
+      if (staff && staff.restaurantId === payload.restaurantId && staff.branchId === payload.branchId) {
+        const room = socketRoomFor.session(payload.sessionId);
+        void client.join(room);
+        return { ok: true, room };
+      }
+      try {
+        const guest = jwt.verify(authToken, getGuestJwtSecret()) as GuestSessionJwtPayload;
+        if (guest.sessionId !== payload.sessionId) {
+          return { ok: false, error: 'Sesión no autorizada.' };
+        }
+        const room = socketRoomFor.session(payload.sessionId);
+        void client.join(room);
+        return { ok: true, room };
+      } catch {
+        return { ok: false, error: 'Token de sesión inválido.' };
+      }
+    }
+
     return { ok: false };
   }
 
@@ -147,7 +223,7 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection {
 
 @Global()
 @Module({
-  providers: [CacheStoreService, RealtimeGateway],
-  exports: [CacheStoreService, RealtimeGateway],
+  providers: [CacheStoreService, RealtimeGateway, RateLimitGuard],
+  exports: [CacheStoreService, RealtimeGateway, RateLimitGuard],
 })
 export class RealtimeModule {}

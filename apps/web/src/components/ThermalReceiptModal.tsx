@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { formatCop } from '@gastro-qr/shared';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, getStoredStaffAuth } from '@/lib/api';
 
 interface ReceiptData {
   restaurant: { name: string; nit: string };
@@ -40,19 +40,30 @@ interface ReceiptData {
 
 export function ThermalReceiptModal({
   sessionId,
+  staffToken,
+  guestToken,
+  receiptToken,
   onClose,
 }: {
   sessionId: string;
+  staffToken?: string | null;
+  guestToken?: string | null;
+  receiptToken?: string | null;
   onClose: () => void;
 }) {
   const [data, setData] = useState<ReceiptData | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch<ReceiptData>(`/api/billing/receipt/${sessionId}`)
+    const fallbackStaff = staffToken ?? getStoredStaffAuth()?.token ?? null;
+    apiFetch<ReceiptData>(`/api/billing/receipt/${sessionId}`, {
+      staffToken: fallbackStaff,
+      guestToken,
+      receiptToken,
+    })
       .then(setData)
       .catch((err) => setError(err instanceof Error ? err.message : 'Error cargando tirilla'));
-  }, [sessionId]);
+  }, [sessionId, staffToken, guestToken, receiptToken]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 print:bg-white print:p-0">

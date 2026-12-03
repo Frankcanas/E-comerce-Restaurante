@@ -2,8 +2,8 @@
 
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, CalendarCheck, Flame, MapPin, UtensilsCrossed } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, CalendarCheck, CheckCircle2, Flame, MapPin, Search, UtensilsCrossed } from 'lucide-react';
 import { formatCop, SOCKET_EVENTS } from '@gastro-qr/shared';
 import { apiFetch, DEFAULT_BRANCH_ID, DEFAULT_RESTAURANT_ID } from '@/lib/api';
 import { useSocketRoom } from '@/lib/useSocketRoom';
@@ -34,6 +34,7 @@ interface PublicMenuResponse {
     description: string;
     priceCop: number;
     station: string;
+    allergens?: string[];
     imageUrl?: string;
     estimatedRangeLabel: string;
     isAvailable: boolean;
@@ -55,7 +56,18 @@ export default function SalonPage() {
   });
   const [notes, setNotes] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
+  const [confirmedReservation, setConfirmedReservation] = useState<{
+    id: string;
+    tableNumber: string;
+    zone: string;
+    customerName: string;
+    partySize: number;
+    reservedFor: string;
+  } | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [menuSearch, setMenuSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('ALL');
+  const [excludeAllergen, setExcludeAllergen] = useState('');
 
   const loadData = useCallback(async () => {
     try {
@@ -141,17 +153,29 @@ export default function SalonPage() {
     e.preventDefault();
     if (!selected) return;
     setMsg(null);
+    setConfirmedReservation(null);
     try {
-      await apiFetch('/api/tables/public-reservations', {
-        method: 'POST',
-        body: JSON.stringify({
-          tableId: selected.id,
-          customerName,
-          customerPhone,
-          partySize,
-          reservedFor: new Date(reservedFor).toISOString(),
-          notes,
-        }),
+      const created = await apiFetch<{ id: string; reservedFor: string }>(
+        '/api/tables/public-reservations',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            tableId: selected.id,
+            customerName,
+            customerPhone,
+            partySize,
+            reservedFor: new Date(reservedFor).toISOString(),
+            notes,
+          }),
+        },
+      );
+      setConfirmedReservation({
+        id: created.id,
+        tableNumber: selected.number,
+        zone: selected.zone,
+        customerName,
+        partySize,
+        reservedFor: created.reservedFor || new Date(reservedFor).toISOString(),
       });
       setMsg(`¡Mesa ${selected.number} reservada! Te esperamos en Zona G.`);
       setCustomerName('');
@@ -162,6 +186,15 @@ export default function SalonPage() {
       setMsg(err instanceof Error ? err.message : 'Error creando reserva');
     }
   };
+
+  const filteredMenuItems = useMemo(() => {
+    return (menu?.items ?? []).filter((it) => {
+      if (selectedCategory !== 'ALL' && it.categoryId !== selectedCategory) return false;
+      if (menuSearch && !it.name.toLowerCase().includes(menuSearch.toLowerCase())) return false;
+      if (excludeAllergen && (it.allergens ?? []).includes(excludeAllergen)) return false;
+      return true;
+    });
+  }, [menu?.items, selectedCategory, menuSearch, excludeAllergen]);
 
   const freeCount = salon?.tables.filter((t) => t.publicColor === 'GREEN').length ?? 0;
 
@@ -343,8 +376,27 @@ export default function SalonPage() {
                         className="mt-1 w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2 text-sm"
                       />
                     </div>
-                    {msg && (
-                      <p className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs font-semibold text-[#3D6B35]">
+                    {confirmedReservation && (
+                      <div className="rounded-2xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-[#3D6B35] space-y-1">
+                        <p className="flex items-center gap-1.5 font-extrabold">
+                          <CheckCircle2 className="h-4 w-4" /> Reserva Confirmada · #
+                          {confirmedReservation.id.slice(-6).toUpperCase()}
+                        </p>
+                        <p>
+                          Mesa <strong>{confirmedReservation.tableNumber}</strong> (
+                          {confirmedReservation.zone}) · {confirmedReservation.partySize} personas
+                        </p>
+                        <p>
+                          Fecha:{' '}
+                          <strong>
+                            {new Date(confirmedReservation.reservedFor).toLocaleString('es-CO')}
+                          </strong>{' '}
+                          (tolerancia 15 min)
+                        </p>
+                      </div>
+                    )}
+                    {msg && !confirmedReservation && (
+                      <p className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs font-semibold text-rose-800">
                         {msg}
                       </p>
                     )}
@@ -370,38 +422,91 @@ export default function SalonPage() {
             </div>
           </div>
         ) : (
-          <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {menu?.items.map((item) => (
-              <div
-                key={item.id}
-                className="overflow-hidden rounded-3xl border border-[#E8DFD3] bg-white shadow-sm"
-              >
-                <div className="relative h-44 bg-[#EFE8DE]">
-                  <img
-                    src={resolveDishImage(item)}
-                    alt={item.name}
-                    className="h-full w-full object-cover"
-                  />
-                  {!item.isAvailable && (
-                    <span className="absolute top-3 right-3 rounded-full bg-[#A63A14] px-3 py-1 text-[11px] font-bold text-white">
-                      Agotado
-                    </span>
-                  )}
-                </div>
-                <div className="p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="font-display text-lg font-bold text-[#1C1612]">{item.name}</h3>
-                    <span className="font-mono text-sm font-bold text-[#A63A14]">
-                      {formatCop(item.priceCop)}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-[#6B5E53]">{item.description}</p>
-                  <p className="mt-2.5 text-[11px] font-medium text-[#8C7D6F]">
-                    Tiempo estimado hoy: {item.estimatedRangeLabel}
-                  </p>
-                </div>
+          <div className="space-y-5">
+            <div className="flex flex-wrap gap-2.5">
+              <div className="relative min-w-[220px] flex-1">
+                <Search className="absolute left-3.5 top-3 h-4 w-4 text-[#8C7D6F]" />
+                <input
+                  value={menuSearch}
+                  onChange={(e) => setMenuSearch(e.target.value)}
+                  placeholder="Buscar platos, cortes, bebidas..."
+                  className="min-h-[42px] w-full rounded-full border border-[#E5DDD2] bg-white py-2 pl-10 pr-4 text-sm shadow-sm placeholder:text-[#9A8C7E]"
+                />
               </div>
-            ))}
+              <select
+                value={excludeAllergen}
+                onChange={(e) => setExcludeAllergen(e.target.value)}
+                className="min-h-[42px] rounded-full border border-[#E5DDD2] bg-white px-4 py-2 text-xs font-semibold text-[#574B40] shadow-sm"
+              >
+                <option value="">Todos los ingredientes</option>
+                <option value="Gluten">Sin Gluten</option>
+                <option value="Lácteos">Sin Lácteos</option>
+                <option value="Mariscos">Sin Mariscos</option>
+                <option value="Maní">Sin Maní</option>
+              </select>
+            </div>
+
+            <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => setSelectedCategory('ALL')}
+                className={`min-h-[38px] touch-manipulation whitespace-nowrap rounded-full px-4 py-2 text-xs font-bold transition ${
+                  selectedCategory === 'ALL'
+                    ? 'bg-[#1C1612] text-[#FAF6F0]'
+                    : 'border border-[#E5DDD2] bg-white text-[#574B40]'
+                }`}
+              >
+                Toda la Carta
+              </button>
+              {menu?.categories.map((cat) => (
+                <button
+                  type="button"
+                  key={cat.id}
+                  onClick={() => setSelectedCategory(cat.id)}
+                  className={`min-h-[38px] touch-manipulation whitespace-nowrap rounded-full px-4 py-2 text-xs font-bold transition ${
+                    selectedCategory === cat.id
+                      ? 'bg-[#1C1612] text-[#FAF6F0]'
+                      : 'border border-[#E5DDD2] bg-white text-[#574B40]'
+                  }`}
+                >
+                  {cat.name}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredMenuItems.map((item) => (
+                <div
+                  key={item.id}
+                  className="overflow-hidden rounded-3xl border border-[#E8DFD3] bg-white shadow-sm"
+                >
+                  <div className="relative h-44 bg-[#EFE8DE]">
+                    <img
+                      src={resolveDishImage(item)}
+                      alt={item.name}
+                      className="h-full w-full object-cover"
+                    />
+                    {!item.isAvailable && (
+                      <span className="absolute top-3 right-3 rounded-full bg-[#A63A14] px-3 py-1 text-[11px] font-bold text-white">
+                        Agotado
+                      </span>
+                    )}
+                  </div>
+                  <div className="p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="font-display text-lg font-bold text-[#1C1612]">{item.name}</h3>
+                      <span className="font-mono text-sm font-bold text-[#A63A14]">
+                        {formatCop(item.priceCop)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-[#6B5E53]">{item.description}</p>
+                    <p className="mt-2.5 text-[11px] font-medium text-[#8C7D6F]">
+                      Tiempo estimado hoy: {item.estimatedRangeLabel}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

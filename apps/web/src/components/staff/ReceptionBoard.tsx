@@ -45,6 +45,10 @@ export interface StaffTable extends SalonTable3D {
     totalCop: number;
     paidCop: number;
     balanceCop: number;
+    _count?: {
+      items: number;
+      payments: number;
+    };
   }>;
   reservations: Array<{
     id: string;
@@ -56,6 +60,7 @@ export interface StaffTable extends SalonTable3D {
 
 export interface SessionDetail {
   id: string;
+  sessionLabel?: string;
   visitPin: string;
   pinApproved: boolean;
   status: string;
@@ -162,6 +167,11 @@ export function ReceptionBoard({
         const detail = await apiFetch<SessionDetail>(`/api/sessions/staff/${sessionId}`, {
           staffToken: token,
         });
+        if (detail.status === 'CLOSED' || detail.status === 'CANCELLED') {
+          setActiveSession(null);
+          setMsg(`La cuenta de Mesa ${detail.table.number} ya fue cerrada.`);
+          return;
+        }
         setActiveSession(detail);
         const pendingPhys = detail.payments?.find(
           (p) => p.status === 'INITIATED' && (p.method === 'CASH' || p.method === 'POS_CARD'),
@@ -195,6 +205,7 @@ export function ReceptionBoard({
     restaurantId,
     branchId,
     channel: 'reception',
+    token,
     onFallbackPoll: refreshAll,
   });
 
@@ -267,17 +278,26 @@ export function ReceptionBoard({
     }
   };
 
-  const rejectPending = async (sessionId: string) => {
+  const removeEmptySession = async (sessionId: string) => {
     try {
-      await apiFetch(`/api/sessions/staff/${sessionId}/reject-pending`, {
-        method: 'POST',
-        staffToken: token,
-      });
-      setMsg('Solicitud rechazada y mesa liberada.');
-      setActiveSession(null);
+      const res = await apiFetch<{ ok: boolean; tableFreed?: boolean }>(
+        `/api/sessions/staff/${sessionId}`,
+        {
+          method: 'DELETE',
+          staffToken: token,
+        },
+      );
+      setMsg(
+        res.tableFreed
+          ? 'Cuenta eliminada y mesa liberada para nuevos clientes.'
+          : 'Cuenta eliminada correctamente.',
+      );
+      if (activeSession?.id === sessionId) {
+        setActiveSession(null);
+      }
       await loadData();
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'No se pudo liberar la mesa');
+      setErrMsg(err instanceof Error ? err.message : 'No se pudo eliminar la cuenta');
     }
   };
 
@@ -420,41 +440,39 @@ export function ReceptionBoard({
       className={`${embedded ? '' : 'min-h-screen bg-[#F4EFEA] p-4'} text-[#1C1612]`}
     >
       <div className="mx-auto max-w-7xl space-y-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[#E5DDD2] bg-white px-5 py-4 shadow-sm">
-          <div className="flex items-center gap-3">
-            {!embedded && (
+        {!embedded ? (
+          <header className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[#E5DDD2] bg-white px-5 py-4 shadow-sm">
+            <div className="flex items-center gap-3">
               <Link
                 href="/"
                 className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-full border border-[#E5DDD2] bg-[#FAF6F0] text-[#574B40]"
               >
                 <ArrowLeft className="h-4 w-4" />
               </Link>
-            )}
-            <div>
-              <h2 className="font-display flex items-center gap-2 text-2xl font-bold leading-none">
-                <Flame className="h-5 w-5 text-[#A63A14]" /> Recepción & Caja POS
-              </h2>
-              <p className="mt-1 text-xs text-[#6B5E53]">
-                Responsable: {userName} · {connected ? '● Salón en vivo' : 'Respaldo HTTP cada 4s'}
-              </p>
+              <div>
+                <h2 className="font-display flex items-center gap-2 text-2xl font-bold leading-none">
+                  <Flame className="h-5 w-5 text-[#A63A14]" /> Recepción & Caja POS
+                </h2>
+                <p className="mt-1 text-xs text-[#6B5E53]">
+                  Responsable: {userName} · {connected ? '● Salón en vivo' : '● Salón sincronizado'}
+                </p>
+              </div>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadData()}
-              className="inline-flex min-h-[42px] touch-manipulation items-center gap-1 rounded-full border border-[#DDD3C5] bg-[#FAF6F0] px-3.5 py-2 text-xs font-bold text-[#574B40]"
-            >
-              <RefreshCw className="h-3.5 w-3.5" /> Actualizar
-            </button>
-            <button
-              type="button"
-              onClick={() => setShow3D((v) => !v)}
-              className="min-h-[42px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-2 text-xs font-bold text-[#FAF6F0]"
-            >
-              {show3D ? 'Ocultar Mapa 3D' : 'Ver Mapa 3D Vivo'}
-            </button>
-            {!embedded && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadData()}
+                className="inline-flex min-h-[42px] touch-manipulation items-center gap-1 rounded-full border border-[#DDD3C5] bg-[#FAF6F0] px-3.5 py-2 text-xs font-bold text-[#574B40]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Actualizar
+              </button>
+              <button
+                type="button"
+                onClick={() => setShow3D((v) => !v)}
+                className="min-h-[42px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-2 text-xs font-bold text-[#FAF6F0]"
+              >
+                {show3D ? 'Ocultar Mapa 3D' : 'Ver Mapa 3D Vivo'}
+              </button>
               <button
                 type="button"
                 onClick={logout}
@@ -462,9 +480,31 @@ export function ReceptionBoard({
               >
                 Cerrar Sesión
               </button>
-            )}
+            </div>
+          </header>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#6B5E53]">
+              {connected ? '● Salón en vivo' : '● Salón sincronizado'}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadData()}
+                className="inline-flex min-h-[38px] touch-manipulation items-center gap-1 rounded-full border border-[#DDD3C5] bg-white px-3.5 py-1.5 text-xs font-bold text-[#574B40]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Actualizar
+              </button>
+              <button
+                type="button"
+                onClick={() => setShow3D((v) => !v)}
+                className="min-h-[38px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-1.5 text-xs font-bold text-[#FAF6F0]"
+              >
+                {show3D ? 'Ocultar Mapa 3D' : 'Ver Mapa 3D Vivo'}
+              </button>
+            </div>
           </div>
-        </header>
+        )}
 
         {msg && (
           <div className="rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-[#3D6B35]">
@@ -595,30 +635,49 @@ export function ReceptionBoard({
                         </p>
                       )}
 
-                      {t.sessions.map((s) => (
-                        <button
-                          type="button"
-                          key={s.id}
-                          onClick={() => void loadSessionDetail(s.id)}
-                          className="mt-2.5 min-h-[44px] w-full touch-manipulation rounded-xl border border-[#E8DFD3] bg-[#FAF6F0] p-2.5 text-left text-xs transition hover:border-[#A63A14]"
-                        >
-                          <div className="flex justify-between font-bold">
-                            <span>{s.sessionLabel}</span>
-                            <span className="font-mono text-[#1C1612]">
-                              {formatCop(s.balanceCop)}
-                            </span>
+                      {t.sessions.map((s) => {
+                        const canDeleteEmpty = s._count
+                          ? s._count.items === 0 && s._count.payments === 0
+                          : s.totalCop === 0 && s.paidCop === 0;
+                        return (
+                          <div
+                            key={s.id}
+                            className="mt-2.5 flex items-stretch gap-1.5"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void loadSessionDetail(s.id)}
+                              className="min-h-[44px] flex-1 touch-manipulation rounded-xl border border-[#E8DFD3] bg-[#FAF6F0] p-2.5 text-left text-xs transition hover:border-[#A63A14]"
+                            >
+                              <div className="flex justify-between font-bold">
+                                <span>{s.sessionLabel}</span>
+                                <span className="font-mono text-[#1C1612]">
+                                  {formatCop(s.balanceCop)}
+                                </span>
+                              </div>
+                              {!s.pinApproved ? (
+                                <span className="text-[10px] font-bold text-[#A63A14]">
+                                  ● Pendiente aprobación · PIN: {s.visitPin}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[10px] font-bold text-[#6B5E53]">
+                                  PIN mesa: {s.visitPin}
+                                </span>
+                              )}
+                            </button>
+                            {canDeleteEmpty && (
+                              <button
+                                type="button"
+                                onClick={() => void removeEmptySession(s.id)}
+                                title="Eliminar cuenta vacía / desalojar mesa"
+                                className="flex min-h-[44px] min-w-[40px] touch-manipulation items-center justify-center rounded-xl border border-rose-200 bg-rose-50 px-2 text-rose-700 transition hover:bg-rose-100"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            )}
                           </div>
-                          {!s.pinApproved ? (
-                            <span className="text-[10px] font-bold text-[#A63A14]">
-                              ● Pendiente aprobación · PIN: {s.visitPin}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-[10px] font-bold text-[#6B5E53]">
-                              PIN mesa: {s.visitPin}
-                            </span>
-                          )}
-                        </button>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[#F2EBE1] pt-2.5 text-xs">
@@ -631,7 +690,7 @@ export function ReceptionBoard({
                           Abrir Mesa
                         </button>
                       )}
-                      {t.status === 'OCCUPIED' && (
+                      {(t.status === 'OCCUPIED' || t.status === 'PAYMENT_PENDING') && (
                         <button
                           type="button"
                           onClick={() => void openSession(t.id, true)}
@@ -769,6 +828,7 @@ export function ReceptionBoard({
                   <div>
                     <h3 className="font-display text-2xl font-bold">
                       Folio · Mesa {activeSession.table.number}
+                      {activeSession.sessionLabel ? ` · ${activeSession.sessionLabel}` : ''}
                     </h3>
                     <div className="mt-1 flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FAF6F0] border border-[#E5DDD2] px-2.5 py-0.5 font-mono text-xs font-bold text-[#A63A14]">
@@ -801,17 +861,30 @@ export function ReceptionBoard({
                     >
                       <Check className="h-4 w-4" /> Aprobar Apertura
                     </button>
-                    {activeSession.items.length === 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void rejectPending(activeSession.id)}
-                        className="inline-flex min-h-[44px] touch-manipulation items-center justify-center rounded-full border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700"
-                      >
-                        Rechazar / Liberar
-                      </button>
-                    )}
+                    {activeSession.items.every((it) => it.status === 'CANCELLED') &&
+                      activeSession.paidCop === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void removeEmptySession(activeSession.id)}
+                          className="inline-flex min-h-[44px] touch-manipulation items-center justify-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Rechazar / Liberar
+                        </button>
+                      )}
                   </div>
                 )}
+
+                {activeSession.pinApproved &&
+                  activeSession.items.every((it) => it.status === 'CANCELLED') &&
+                  activeSession.paidCop === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void removeEmptySession(activeSession.id)}
+                      className="inline-flex min-h-[42px] w-full touch-manipulation items-center justify-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Eliminar Cuenta / Desalojar Mesa
+                    </button>
+                  )}
 
                 <div className="flex gap-2 text-xs">
                   <select
@@ -1040,6 +1113,7 @@ export function ReceptionBoard({
       {receiptSessionId && (
         <ThermalReceiptModal
           sessionId={receiptSessionId}
+          staffToken={token}
           onClose={() => setReceiptSessionId(null)}
         />
       )}

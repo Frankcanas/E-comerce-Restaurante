@@ -38,15 +38,44 @@ export function StaffLoginGate({
 }) {
   const [auth, setAuth] = useState<{ token: string; user: StaffUser } | null>(null);
   const [hydrated, setHydrated] = useState(false);
-
-  useEffect(() => {
-    setAuth(getStoredStaffAuth());
-    setHydrated(true);
-  }, []);
   const [email, setEmail] = useState('fran@recepcion.com');
   const [password, setPassword] = useState('1234');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const stored = getStoredStaffAuth();
+    if (!stored) {
+      setHydrated(true);
+      return;
+    }
+    // Validar token guardado contra el backend antes de montar paneles
+    apiFetch<{ user: StaffUser }>('/api/auth/me', { staffToken: stored.token })
+      .then((res) => {
+        const next = { token: stored.token, user: res.user };
+        saveStoredStaffAuth(next);
+        setAuth(next);
+      })
+      .catch(() => {
+        saveStoredStaffAuth(null);
+        setAuth(null);
+        setError('Tu sesión anterior expiró. Ingresa nuevamente.');
+      })
+      .finally(() => {
+        setHydrated(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    const onUnauth = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      saveStoredStaffAuth(null);
+      setAuth(null);
+      setError(detail || 'Tu sesión expiró. Ingresa nuevamente.');
+    };
+    window.addEventListener('gastro:staff-unauthorized', onUnauth);
+    return () => window.removeEventListener('gastro:staff-unauthorized', onUnauth);
+  }, []);
 
   const performLogin = async (loginEmail: string, loginPass: string) => {
     setLoading(true);

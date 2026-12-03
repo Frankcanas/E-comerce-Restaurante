@@ -18,6 +18,7 @@ import {
   updateTableLayoutSchema,
 } from '@gastro-qr/shared';
 import { CurrentStaff, Roles, type StaffJwtPayload } from '../../common/auth.decorators';
+import { RateLimit, RateLimitGuard } from '../../common/rate-limit.guard';
 import { StaffAuthGuard } from '../auth/auth.module';
 import { TablesService } from './tables.service';
 
@@ -34,6 +35,8 @@ export class TablesController {
   }
 
   @Post('public-reservations')
+  @UseGuards(RateLimitGuard)
+  @RateLimit('public_reservations', 10, 60)
   async createPublicReservation(
     @Body() body: unknown,
     @Query('restaurantId') restaurantId = 'rest_brasa_dorada',

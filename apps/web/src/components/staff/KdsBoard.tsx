@@ -3,14 +3,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
-  AlertTriangle,
   ArrowLeft,
   CheckCircle,
   Flame,
   RefreshCw,
   Volume2,
   Wifi,
-  WifiOff,
 } from 'lucide-react';
 import { KITCHEN_STATIONS, SOCKET_EVENTS, type OrderItemStatus } from '@gastro-qr/shared';
 import { apiFetch } from '@/lib/api';
@@ -99,11 +97,12 @@ export function KdsBoard({
     }
   }, [station, token, restaurantId, branchId]);
 
-  const { socket, connected, disconnectedSeconds } = useSocketRoom({
+  const { socket, connected } = useSocketRoom({
     restaurantId,
     branchId,
     channel: 'kds',
     station,
+    token,
     enabled: shiftStarted,
     onFallbackPoll: loadSnapshot,
   });
@@ -209,13 +208,6 @@ export function KdsBoard({
     <section
       className={`${embedded ? 'rounded-3xl border border-white/10' : 'min-h-screen'} bg-[#141210] p-4 text-[#FAF6F0] sm:p-5`}
     >
-      {disconnectedSeconds >= 10 && !errMsg && (
-        <div className="mb-4 flex items-center justify-center gap-2 rounded-2xl bg-[#92400E] px-4 py-2.5 text-xs font-extrabold text-amber-100">
-          <AlertTriangle className="h-4 w-4 shrink-0" />
-          Modo respaldo HTTP cada 4s ({disconnectedSeconds}s sin socket en vivo)
-        </div>
-      )}
-
       {errMsg && (
         <div className="mb-4 rounded-2xl border border-rose-500/40 bg-rose-950/70 px-4 py-3 text-xs font-bold text-rose-200">
           {errMsg}
@@ -243,15 +235,9 @@ export function KdsBoard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold ${
-              connected
-                ? 'border border-emerald-700/50 bg-emerald-950/80 text-emerald-300'
-                : 'border border-amber-700/50 bg-amber-950/80 text-amber-300'
-            }`}
-          >
-            {connected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-            {connected ? 'En vivo' : 'Respaldo HTTP'}
+          <span className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-emerald-700/50 bg-emerald-950/80 px-3.5 py-1.5 text-xs font-bold text-emerald-300">
+            <Wifi className="h-3.5 w-3.5" />
+            {connected ? 'En vivo' : 'Sincronizado'}
           </span>
           <button
             type="button"

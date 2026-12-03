@@ -42,6 +42,11 @@ import {
   type GuestSessionJwtPayload,
   type StaffJwtPayload,
 } from '../../common/auth.decorators';
+import {
+  decryptSecret,
+  encryptSecret,
+  resolveWompiCredentials,
+} from '../../common/crypto.util';
 
 export interface ResolvedWompiConfig {
   env: 'sandbox' | 'production';
@@ -95,43 +100,7 @@ export class PaymentsService {
       },
     });
 
-    const rawPub = restaurant?.wompiPublicKey?.trim() || process.env.WOMPI_PUBLIC_KEY || '';
-    const rawPrv = restaurant?.wompiPrivateKey?.trim() || process.env.WOMPI_PRIVATE_KEY || '';
-    const rawInt =
-      restaurant?.wompiIntegritySecret?.trim() || process.env.WOMPI_INTEGRITY_SECRET || '';
-    const rawEvt = restaurant?.wompiEventsSecret?.trim() || process.env.WOMPI_EVENTS_SECRET || '';
-
-    const envFromDbOrProcess = restaurant?.wompiPublicKey?.trim()
-      ? restaurant.wompiEnv
-      : process.env.WOMPI_ENV || 'sandbox';
-
-    const env: 'sandbox' | 'production' =
-      rawPub.startsWith('pub_prod_') || envFromDbOrProcess === 'production'
-        ? 'production'
-        : 'sandbox';
-
-    const publicKey = rawPub || 'pub_test_sandbox_demo';
-    const integritySecret = rawInt || 'test_integrity_sandbox_secret';
-    const eventsSecret = rawEvt || 'test_events_hmac_secret';
-
-    const isRealConfigured =
-      Boolean(rawPub) &&
-      rawPub !== 'pub_test_sandbox_demo' &&
-      Boolean(rawInt) &&
-      rawInt !== 'test_integrity_sandbox_secret';
-
-    const apiBaseUrl =
-      env === 'production' ? 'https://production.wompi.co/v1' : 'https://sandbox.wompi.co/v1';
-
-    return {
-      env,
-      publicKey,
-      privateKey: rawPrv,
-      integritySecret,
-      eventsSecret,
-      isRealConfigured,
-      apiBaseUrl,
-    };
+    return resolveWompiCredentials(restaurant);
   }
 
   private computeWompiIntegritySignature(
@@ -307,7 +276,8 @@ export class PaymentsService {
       },
     });
 
-    const nextIntegrity = input.integritySecret?.trim() || current.wompiIntegritySecret || '';
+    const nextIntegrity =
+      input.integritySecret?.trim() || decryptSecret(current.wompiIntegritySecret) || '';
     if (!nextIntegrity) {
       throw new BadRequestException('El Secreto de Integridad de Wompi es obligatorio.');
     }
@@ -317,9 +287,13 @@ export class PaymentsService {
       data: {
         wompiEnv: input.env,
         wompiPublicKey: input.publicKey.trim(),
-        wompiPrivateKey: input.privateKey?.trim() || current.wompiPrivateKey || null,
-        wompiIntegritySecret: nextIntegrity,
-        wompiEventsSecret: input.eventsSecret?.trim() || current.wompiEventsSecret || null,
+        wompiPrivateKey: input.privateKey?.trim()
+          ? encryptSecret(input.privateKey.trim())
+          : current.wompiPrivateKey || null,
+        wompiIntegritySecret: encryptSecret(nextIntegrity),
+        wompiEventsSecret: input.eventsSecret?.trim()
+          ? encryptSecret(input.eventsSecret.trim())
+          : current.wompiEventsSecret || null,
       },
     });
 
@@ -384,19 +358,28 @@ export class PaymentsService {
     }
 
     let consumptionAmountCop = summary.availableToPayCop;
+    let selectedItemIdsToSave: string[] = [];
 
     if (input.splitMode === 'EQUAL' && input.splitParts && input.splitParts > 1) {
       const shares = splitAmountEquallyCop(summary.availableToPayCop, input.splitParts);
       consumptionAmountCop = shares[0];
     } else if (input.splitMode === 'PARTIAL' && input.partialAmountCop) {
+      const minPartial = Math.min(1000, summary.availableToPayCop);
+      if (input.partialAmountCop < minPartial) {
+        throw new BadRequestException(`El abono mínimo permitido es ${minPartial} COP.`);
+      }
       consumptionAmountCop = Math.min(summary.availableToPayCop, input.partialAmountCop);
-    } else if (input.splitMode === 'BY_ITEMS' && input.selectedItemIds?.length) {
+    } else if (input.splitMode === 'BY_ITEMS') {
+      if (!input.selectedItemIds?.length) {
+        throw new BadRequestException('Selecciona al menos un plato pendiente por pagar.');
+      }
       const selectedItems = summary.items.filter(
-        (it) => input.selectedItemIds!.includes(it.id) && it.status !== 'CANCELLED',
+        (it) => input.selectedItemIds!.includes(it.id) && it.status !== 'CANCELLED' && !it.isPaid,
       );
       if (selectedItems.length === 0) {
-        throw new BadRequestException('No seleccionaste ítems válidos.');
+        throw new BadRequestException('Los ítems seleccionados ya fueron pagados o anulados.');
       }
+      selectedItemIdsToSave = selectedItems.map((it) => it.id);
       const selectedSummary = calculateColombianBillSummary(
         selectedItems.map((it) => ({
           unitPriceCop: it.unitPriceCop,
@@ -407,10 +390,10 @@ export class PaymentsService {
           isComplimentary: it.isComplimentary,
         })),
       );
-      consumptionAmountCop = Math.min(
-        summary.availableToPayCop,
-        selectedSummary.totalConsumptionCop,
-      );
+      const preDiscountTotal = summary.totalCop + summary.discountCop;
+      const discountFactor = preDiscountTotal > 0 ? summary.totalCop / preDiscountTotal : 1;
+      const discountedItemsTotal = Math.round(selectedSummary.totalConsumptionCop * discountFactor);
+      consumptionAmountCop = Math.min(summary.availableToPayCop, discountedItemsTotal);
     }
 
     const baseRatio =
@@ -441,6 +424,7 @@ export class PaymentsService {
         splitMode: input.splitMode,
         amountCop: consumptionAmountCop,
         tipCop,
+        selectedItemIdsJson: JSON.stringify(selectedItemIdsToSave),
         status: isDigital ? 'VERIFYING' : 'INITIATED',
         idempotencyKey: input.idempotencyKey,
         providerReference: reference,
@@ -605,7 +589,10 @@ export class PaymentsService {
           data?: WompiApiTx[] | WompiApiTx;
         };
         if (Array.isArray(json.data)) {
-          wompiTx = json.data[0] ?? null;
+          wompiTx =
+            json.data.find((t) => (t.status || '').toUpperCase() === 'APPROVED') ??
+            json.data[0] ??
+            null;
         } else {
           wompiTx = json.data ?? null;
         }
@@ -655,7 +642,9 @@ export class PaymentsService {
       },
     });
 
-    if (nextStatus === 'REJECTED') {
+    if (nextStatus === 'APPROVED') {
+      await this.markSelectedItemsPaid(tx.id, tx.selectedItemIdsJson);
+    } else {
       await this.restoreTableOpenIfNoVerifying(tx.tableSessionId);
     }
 
@@ -666,20 +655,39 @@ export class PaymentsService {
       status: nextStatus,
       wompiStatus,
       statusMessage: wompiTx.status_message || null,
+      receiptToken: this.sessionsService.signReceiptToken(tx.tableSessionId),
       session: refreshed,
     };
+  }
+
+  private async markSelectedItemsPaid(txId: string, selectedItemIdsJson?: string | null) {
+    if (!selectedItemIdsJson) return;
+    try {
+      const ids = JSON.parse(selectedItemIdsJson) as string[];
+      if (Array.isArray(ids) && ids.length > 0) {
+        await this.prisma.orderItem.updateMany({
+          where: { id: { in: ids }, isPaid: false },
+          data: { isPaid: true, paidTransactionId: txId },
+        });
+      }
+    } catch {
+      // Ignorar JSON malformado
+    }
   }
 
   /**
    * Simulador Sandbox para pruebas automatizadas E2E con webhook HMAC-SHA256.
    */
   async simulateSandboxWompiResult(
+    guestSessionId: string,
     transactionId: string,
     outcome: 'APPROVED' | 'DECLINED',
   ) {
-    const tx = await this.prisma.paymentTransaction.findUnique({ where: { id: transactionId } });
+    const tx = await this.prisma.paymentTransaction.findFirst({
+      where: { id: transactionId, tableSessionId: guestSessionId },
+    });
     if (!tx || !tx.providerReference) {
-      throw new NotFoundException('Transacción digital no encontrada.');
+      throw new NotFoundException('Transacción digital no encontrada para esta mesa.');
     }
     const cfg = await this.resolveWompiConfig(tx.restaurantId);
     if (cfg.env !== 'sandbox') {
@@ -781,7 +789,9 @@ export class PaymentsService {
       },
     });
 
-    if (nextStatus === 'REJECTED') {
+    if (nextStatus === 'APPROVED') {
+      await this.markSelectedItemsPaid(tx.id, tx.selectedItemIdsJson);
+    } else {
       await this.restoreTableOpenIfNoVerifying(tx.tableSessionId);
     }
 
@@ -789,9 +799,39 @@ export class PaymentsService {
     return { ok: true, status: nextStatus, session: refreshed };
   }
 
+  async cancelPendingGuestPayment(guest: GuestSessionJwtPayload, transactionId: string) {
+    const tx = await this.prisma.paymentTransaction.findFirst({
+      where: {
+        id: transactionId,
+        tableSessionId: guest.sessionId,
+        status: { in: ['VERIFYING', 'INITIATED'] },
+      },
+    });
+    if (!tx) {
+      throw new NotFoundException('No se encontró un intento de pago pendiente para cancelar.');
+    }
+
+    await this.prisma.paymentTransaction.update({
+      where: { id: tx.id },
+      data: { status: 'EXPIRED' },
+    });
+
+    await this.restoreTableOpenIfNoVerifying(tx.tableSessionId);
+    const refreshed = await this.sessionsService.getSessionSummary(tx.tableSessionId);
+
+    this.realtime.emitPaymentUpdated(tx.restaurantId, tx.branchId, tx.tableSessionId, {
+      sessionId: tx.tableSessionId,
+      transactionId: tx.id,
+      status: 'EXPIRED',
+      balanceCop: refreshed.balanceCop,
+    });
+
+    return { ok: true, session: refreshed };
+  }
+
   private async restoreTableOpenIfNoVerifying(sessionId: string) {
     const pendingCount = await this.prisma.paymentTransaction.count({
-      where: { tableSessionId: sessionId, status: 'VERIFYING' },
+      where: { tableSessionId: sessionId, status: { in: ['VERIFYING', 'INITIATED'] } },
     });
     if (pendingCount > 0) return;
 
@@ -856,9 +896,12 @@ export class PaymentsService {
     }
     const tipCop = Math.max(0, input.tipCop ?? 0);
 
-    let totalCollectCop = amountDueConsumption + tipCop;
+    const rawCollectCop = amountDueConsumption + tipCop;
+    let totalCollectCop = rawCollectCop;
+    let roundingAdjustmentCop = 0;
     if (input.method === 'CASH' && input.applyCashRounding) {
-      totalCollectCop = roundCashCop(totalCollectCop, roundingStep);
+      totalCollectCop = roundCashCop(rawCollectCop, roundingStep);
+      roundingAdjustmentCop = totalCollectCop - rawCollectCop;
     }
 
     const cashReceivedCop =
@@ -886,6 +929,7 @@ export class PaymentsService {
         splitMode: amountDueConsumption < session.balanceCop ? 'PARTIAL' : 'FULL',
         amountCop: amountDueConsumption,
         tipCop,
+        roundingAdjustmentCop,
         cashReceivedCop,
         changeCop,
         status: 'APPROVED',
@@ -950,10 +994,13 @@ export class PaymentsService {
       });
 
       await this.billingService.issueInvoiceForSession(updated.id, {
-        docType: 'ELECTRONIC_POS',
-        customerDocType: 'CONSUMIDOR_FINAL',
-        customerDocNumber: CONSUMIDOR_FINAL_DOC,
-        customerName: CONSUMIDOR_FINAL_NAME,
+        docType:
+          sessionWithTable.desiredDocType === 'FEV' ? 'FEV' : 'ELECTRONIC_POS',
+        customerDocType: sessionWithTable.desiredCustomerDocType || 'CONSUMIDOR_FINAL',
+        customerDocNumber:
+          sessionWithTable.desiredCustomerDocNumber || CONSUMIDOR_FINAL_DOC,
+        customerName: sessionWithTable.desiredCustomerName || CONSUMIDOR_FINAL_NAME,
+        customerEmail: sessionWithTable.desiredCustomerEmail || undefined,
       });
     }
 
@@ -963,6 +1010,7 @@ export class PaymentsService {
       paidCop: updated.paidCop,
       tipCop: updated.tipCop,
       settled: updated.balanceCop <= 0,
+      receiptToken: this.sessionsService.signReceiptToken(updated.id),
     });
 
     return this.sessionsService.getSessionSummary(updated.id);
@@ -987,6 +1035,15 @@ export class PaymentsController {
     const parsed = verifyWompiPaymentSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
     return this.paymentsService.verifyGuestWompiPayment(guest, parsed.data);
+  }
+
+  @Post('guest/cancel-pending/:txId')
+  @UseGuards(GuestAuthGuard)
+  cancelPendingGuest(
+    @CurrentGuest() guest: GuestSessionJwtPayload,
+    @Param('txId') txId: string,
+  ) {
+    return this.paymentsService.cancelPendingGuestPayment(guest, txId);
   }
 
   @Get('staff/wompi-config')
@@ -1015,10 +1072,12 @@ export class PaymentsController {
   @Post('sandbox/simulate-wompi/:txId')
   @UseGuards(GuestAuthGuard)
   simulateSandbox(
+    @CurrentGuest() guest: GuestSessionJwtPayload,
     @Param('txId') txId: string,
     @Body() body: { outcome?: 'APPROVED' | 'DECLINED' },
   ) {
     return this.paymentsService.simulateSandboxWompiResult(
+      guest.sessionId,
       txId,
       body?.outcome === 'DECLINED' ? 'DECLINED' : 'APPROVED',
     );

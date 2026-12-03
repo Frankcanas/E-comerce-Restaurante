@@ -66,6 +66,7 @@ export class AnalyticsService {
     const paymentsByMethod: Record<string, { count: number; amountCop: number; tipCop: number }> = {};
     let cashTipsCop = 0;
     let digitalTipsCop = 0;
+    let roundingAdjustmentCop = 0;
 
     for (const p of payments) {
       if (!paymentsByMethod[p.method]) {
@@ -74,6 +75,7 @@ export class AnalyticsService {
       paymentsByMethod[p.method].count += 1;
       paymentsByMethod[p.method].amountCop += p.amountCop;
       paymentsByMethod[p.method].tipCop += p.tipCop;
+      roundingAdjustmentCop += p.roundingAdjustmentCop ?? 0;
 
       if (p.method === 'CASH') cashTipsCop += p.tipCop;
       else digitalTipsCop += p.tipCop;
@@ -147,6 +149,7 @@ export class AnalyticsService {
         totalTipsCop: cashTipsCop + digitalTipsCop,
         cashTipsCop,
         digitalTipsCop,
+        roundingAdjustmentCop,
       },
       paymentsByMethod,
       cancellationsSummary: {
@@ -176,6 +179,7 @@ export class AnalyticsService {
       `Descuentos (COP),${metrics.kpis.totalDiscountsCop}`,
       `Propinas Efectivo (COP),${metrics.kpis.cashTipsCop}`,
       `Propinas Digitales (COP),${metrics.kpis.digitalTipsCop}`,
+      `Ajuste Redondeo Efectivo (COP),${metrics.kpis.roundingAdjustmentCop}`,
       '',
       'Metodo de Pago,Transacciones,Consumo (COP),Propinas (COP)',
       ...Object.entries(metrics.paymentsByMethod).map(

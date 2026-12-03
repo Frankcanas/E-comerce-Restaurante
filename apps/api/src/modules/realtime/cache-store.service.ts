@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import crypto from 'node:crypto';
 import Redis from 'ioredis';
 
 export interface CartItemEntry {
@@ -38,6 +39,7 @@ export class CacheStoreService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CacheStoreService.name);
   private redis: Redis | null = null;
   private readonly memoryKv = new Map<string, { value: string; expiresAt?: number }>();
+  private readonly memoryLocks = new Map<string, Promise<void>>();
 
   async onModuleInit() {
     const redisUrl = process.env.REDIS_URL;
@@ -118,10 +120,76 @@ export class CacheStoreService implements OnModuleInit, OnModuleDestroy {
   }
 
   async checkCooldown(key: string, cooldownSeconds: number): Promise<boolean> {
+    if (this.redis) {
+      const res = await this.redis.set(key, '1', 'EX', cooldownSeconds, 'NX');
+      return res === 'OK';
+    }
     const existing = await this.get(key);
     if (existing) return false;
     await this.set(key, '1', cooldownSeconds);
     return true;
+  }
+
+  async incrWithTtl(key: string, windowSeconds: number): Promise<number> {
+    if (this.redis) {
+      const count = await this.redis.incr(key);
+      if (count === 1 && windowSeconds > 0) {
+        await this.redis.expire(key, windowSeconds);
+      }
+      return count;
+    }
+    const currentRaw = await this.get(key);
+    const next = (currentRaw ? Number(currentRaw) || 0 : 0) + 1;
+    const existing = this.memoryKv.get(key);
+    const expiresAt =
+      existing?.expiresAt && existing.expiresAt > Date.now()
+        ? existing.expiresAt
+        : Date.now() + windowSeconds * 1000;
+    this.memoryKv.set(key, { value: String(next), expiresAt });
+    return next;
+  }
+
+  /**
+   * Ejecuta una sección crítica protegida por lock distribuido (Redis) o mutex en memoria por clave.
+   */
+  async withLock<T>(lockKey: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
+    if (this.redis) {
+      const token = crypto.randomBytes(12).toString('hex');
+      const fullKey = `lock:${lockKey}`;
+      const deadline = Date.now() + Math.max(2000, ttlMs);
+      while (Date.now() < deadline) {
+        const acquired = await this.redis.set(fullKey, token, 'PX', ttlMs, 'NX');
+        if (acquired === 'OK') {
+          try {
+            return await fn();
+          } finally {
+            const lua =
+              'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+            await this.redis.eval(lua, 1, fullKey, token).catch(() => undefined);
+          }
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Tiempo de espera agotado adquiriendo lock ${lockKey}`);
+    }
+
+    const prev = this.memoryLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.memoryLocks.set(lockKey, chained);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.memoryLocks.get(lockKey) === chained) {
+        this.memoryLocks.delete(lockKey);
+      }
+    }
   }
 
   private assistanceKey(restaurantId: string, branchId: string): string {
@@ -134,9 +202,11 @@ export class CacheStoreService implements OnModuleInit, OnModuleDestroy {
     entry: AssistanceRequestEntry,
   ): Promise<void> {
     const key = this.assistanceKey(restaurantId, branchId);
-    const list = (await this.getJson<AssistanceRequestEntry[]>(key)) ?? [];
-    const next = [entry, ...list.filter((item) => item.id !== entry.id)].slice(0, 50);
-    await this.setJson(key, next, 7200);
+    await this.withLock(`assist:${restaurantId}:${branchId}`, 5000, async () => {
+      const list = (await this.getJson<AssistanceRequestEntry[]>(key)) ?? [];
+      const next = [entry, ...list.filter((item) => item.id !== entry.id)].slice(0, 50);
+      await this.setJson(key, next, 7200);
+    });
   }
 
   async listAssistanceRequests(
@@ -155,9 +225,11 @@ export class CacheStoreService implements OnModuleInit, OnModuleDestroy {
     requestId: string,
   ): Promise<void> {
     const key = this.assistanceKey(restaurantId, branchId);
-    const list = await this.listAssistanceRequests(restaurantId, branchId);
-    const next = list.filter((item) => item.id !== requestId);
-    await this.setJson(key, next, 7200);
+    await this.withLock(`assist:${restaurantId}:${branchId}`, 5000, async () => {
+      const list = await this.listAssistanceRequests(restaurantId, branchId);
+      const next = list.filter((item) => item.id !== requestId);
+      await this.setJson(key, next, 7200);
+    });
   }
 
   isRedisConnected(): boolean {

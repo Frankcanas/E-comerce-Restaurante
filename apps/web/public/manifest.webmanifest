@@ -1,0 +1,16 @@
+{
+  "name": "La Brasa Dorada · GastroQR 3D",
+  "short_name": "La Brasa Dorada",
+  "description": "Carta QR, Salón 3D en vivo, KDS y pagos digitales Wompi Colombia.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF6F0",
+  "theme_color": "#A63A14",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

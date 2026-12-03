@@ -3,16 +3,22 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Injectable,
   Logger,
   Module,
   NotFoundException,
+  OnModuleDestroy,
   OnModuleInit,
   Param,
   Post,
+  Query,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import crypto from 'node:crypto';
+import jwt from 'jsonwebtoken';
+import { Queue, Worker } from 'bullmq';
 import {
   CONSUMIDOR_FINAL_DOC,
   CONSUMIDOR_FINAL_NAME,
@@ -26,7 +32,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.module';
 import { AuditService } from '../audit/audit.module';
 import { AuthModule, StaffAuthGuard } from '../auth/auth.module';
-import { GuestAuthGuard, SessionsModule } from '../sessions/sessions.module';
+import { GuestAuthGuard, SessionsModule, SessionsService } from '../sessions/sessions.module';
 import {
   CurrentGuest,
   CurrentStaff,
@@ -34,6 +40,7 @@ import {
   type GuestSessionJwtPayload,
   type StaffJwtPayload,
 } from '../../common/auth.decorators';
+import { getGuestJwtSecret, getStaffJwtSecret } from '../../common/crypto.util';
 
 export interface DianTransmitRequest {
   invoiceId: string;
@@ -104,14 +111,18 @@ class ExternalProviderSkeletonAdapter implements DianProviderAdapter {
 }
 
 @Injectable()
-export class BillingService implements OnModuleInit {
+export class BillingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BillingService.name);
   private readonly adapters = new Map<DianProviderName, DianProviderAdapter>();
+  private dianQueue: Queue | null = null;
+  private dianWorker: Worker | null = null;
+  private retryInterval: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
     private readonly audit: AuditService,
+    private readonly sessionsService: SessionsService,
   ) {
     this.adapters.set('SANDBOX', new SandboxDianAdapter());
     this.adapters.set('SIIGO', new ExternalProviderSkeletonAdapter('SIIGO'));
@@ -120,7 +131,89 @@ export class BillingService implements OnModuleInit {
   }
 
   onModuleInit() {
+    const redisUrl = process.env.REDIS_URL?.trim();
+    if (redisUrl) {
+      try {
+        const parsed = new URL(redisUrl);
+        const connection = {
+          host: parsed.hostname,
+          port: Number(parsed.port || 6379),
+          ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+        };
+        this.dianQueue = new Queue('dian-invoices', { connection });
+        this.dianWorker = new Worker(
+          'dian-invoices',
+          async (job) => {
+            const invoiceId = (job.data as { invoiceId?: string })?.invoiceId;
+            if (invoiceId) {
+              await this.processDianQueueJob(invoiceId);
+            }
+          },
+          { connection, concurrency: 3 },
+        );
+        this.logger.log('Cola persistente BullMQ inicializada para transmisión DIAN.');
+      } catch (err) {
+        this.logger.warn(`BullMQ desactivado (${String(err)}), usando cola local con reintentos.`);
+      }
+    }
+
+    // Worker de contingencia para reintentar automáticamente facturas en DIAN_PENDING_RETRY
+    this.retryInterval = setInterval(() => {
+      void this.retryPendingDianInvoices();
+    }, 30_000);
+    this.retryInterval.unref();
+
     this.logger.log(`BillingService inicializado (DIAN_PROVIDER=${process.env.DIAN_PROVIDER || 'SANDBOX'}).`);
+  }
+
+  async onModuleDestroy() {
+    if (this.retryInterval) {
+      clearInterval(this.retryInterval);
+      this.retryInterval = null;
+    }
+    if (this.dianWorker) {
+      await this.dianWorker.close().catch(() => undefined);
+    }
+    if (this.dianQueue) {
+      await this.dianQueue.close().catch(() => undefined);
+    }
+  }
+
+  private async enqueueDianTransmission(invoiceId: string) {
+    if (this.dianQueue) {
+      try {
+        await this.dianQueue.add(
+          'transmit',
+          { invoiceId },
+          {
+            attempts: 5,
+            backoff: { type: 'exponential', delay: 5000 },
+            removeOnComplete: true,
+          },
+        );
+        return;
+      } catch (err) {
+        this.logger.warn(`Fallo encolando en BullMQ (${String(err)}), procesando directo.`);
+      }
+    }
+    setImmediate(() => {
+      void this.processDianQueueJob(invoiceId);
+    });
+  }
+
+  private async retryPendingDianInvoices() {
+    try {
+      const pending = await this.prisma.electronicInvoice.findMany({
+        where: { dianStatus: 'DIAN_PENDING_RETRY', retryCount: { lt: 5 } },
+        take: 10,
+        orderBy: { updatedAt: 'asc' },
+      });
+      for (const inv of pending) {
+        await this.processDianQueueJob(inv.id);
+      }
+    } catch {
+      // Silencioso en caso de apagado de BD durante tests
+    }
   }
 
   async issueInvoiceForSession(
@@ -158,7 +251,55 @@ export class BillingService implements OnModuleInit {
       },
     });
     if (existingActive) {
-      return existingActive;
+      const wantsPersonalizedFev =
+        (input.docType === 'FEV' ||
+          (input.customerDocNumber && input.customerDocNumber !== CONSUMIDOR_FINAL_DOC)) &&
+        existingActive.customerDocNumber === CONSUMIDOR_FINAL_DOC;
+
+      if (!wantsPersonalizedFev) {
+        return existingActive;
+      }
+
+      if (existingActive.dianStatus === 'QUEUED') {
+        const updatedDraft = await this.prisma.electronicInvoice.update({
+          where: { id: existingActive.id },
+          data: {
+            docType: input.docType,
+            customerDocType: input.customerDocType || 'CC',
+            customerDocNumber: input.customerDocNumber,
+            customerName: input.customerName,
+            customerEmail: input.customerEmail || null,
+          },
+        });
+        return updatedDraft;
+      }
+
+      // Si ya se había emitido automáticamente POS a Consumidor Final, emitir Nota Crédito y generar la FEV personalizada
+      await this.prisma.electronicInvoice.create({
+        data: {
+          restaurantId: existingActive.restaurantId,
+          branchId: existingActive.branchId,
+          tableSessionId: existingActive.tableSessionId,
+          docType: 'CREDIT_NOTE',
+          customerDocType: existingActive.customerDocType,
+          customerDocNumber: existingActive.customerDocNumber,
+          customerName: existingActive.customerName,
+          customerEmail: existingActive.customerEmail,
+          subtotalBaseCop: existingActive.subtotalBaseCop,
+          discountCop: existingActive.discountCop,
+          impoconsumoCop: existingActive.impoconsumoCop,
+          vatCop: existingActive.vatCop,
+          tipCop: existingActive.tipCop,
+          totalCop: existingActive.totalCop,
+          provider: existingActive.provider,
+          dianStatus: 'QUEUED',
+          referenceInvoiceId: existingActive.id,
+          payloadJson: JSON.stringify({
+            reason: 'Reemplazo por solicitud de factura personalizada del cliente',
+            referenceCufe: existingActive.cufeCude,
+          }),
+        },
+      }).then((cn) => this.enqueueDianTransmission(cn.id));
     }
 
     const providerName = (process.env.DIAN_PROVIDER || session.restaurant.dianProvider || 'SANDBOX') as DianProviderName;
@@ -185,10 +326,7 @@ export class BillingService implements OnModuleInit {
       },
     });
 
-    // Despacho asíncrono sin bloquear la caja ni al cliente
-    setImmediate(() => {
-      void this.processDianQueueJob(invoice.id);
-    });
+    await this.enqueueDianTransmission(invoice.id);
 
     return invoice;
   }
@@ -320,9 +458,7 @@ export class BillingService implements OnModuleInit {
       metadata: { originalInvoiceId: original.id, cufeCude: original.cufeCude },
     });
 
-    setImmediate(() => {
-      void this.processDianQueueJob(creditNote.id);
-    });
+    await this.enqueueDianTransmission(creditNote.id);
 
     return creditNote;
   }
@@ -336,6 +472,50 @@ export class BillingService implements OnModuleInit {
     });
   }
 
+  async verifyReceiptAccess(
+    sessionId: string,
+    headers: { authorization?: string; 'x-guest-session'?: string; 'x-receipt-token'?: string },
+    receiptQueryToken?: string,
+  ): Promise<boolean> {
+    const rt = receiptQueryToken || headers['x-receipt-token'];
+    if (rt && this.sessionsService.verifyReceiptToken(rt, sessionId)) {
+      return true;
+    }
+    const guestHeader = headers['x-guest-session'];
+    if (guestHeader) {
+      try {
+        const guest = jwt.verify(guestHeader, getGuestJwtSecret()) as GuestSessionJwtPayload;
+        if (guest.sessionId === sessionId) return true;
+      } catch {
+        // continuar a validación staff
+      }
+    }
+    const authHeader = headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+    if (token) {
+      try {
+        const staff = jwt.verify(token, getStaffJwtSecret()) as StaffJwtPayload;
+        const owned = await this.prisma.tableSession.findFirst({
+          where: {
+            id: sessionId,
+            restaurantId: staff.restaurantId,
+            branchId: staff.branchId,
+          },
+          select: { id: true },
+        });
+        return Boolean(owned);
+      } catch {
+        try {
+          const guest = jwt.verify(token, getGuestJwtSecret()) as GuestSessionJwtPayload;
+          if (guest.sessionId === sessionId) return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
   async getThermalReceipt80mm(sessionId: string) {
     const session = await this.prisma.tableSession.findUnique({
       where: { id: sessionId },
@@ -345,7 +525,11 @@ export class BillingService implements OnModuleInit {
         table: true,
         items: { where: { status: { not: 'CANCELLED' } } },
         payments: { where: { status: 'APPROVED' } },
-        invoices: { orderBy: { createdAt: 'desc' }, take: 1 },
+        invoices: {
+          where: { docType: { in: ['ELECTRONIC_POS', 'FEV'] } },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
       },
     });
     if (!session) throw new NotFoundException('Sesión no encontrada.');
@@ -392,6 +576,21 @@ export class BillingController {
     const parsed = issueInvoiceSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
     return this.billingService.issueInvoiceForSession(guest.sessionId, parsed.data);
+  }
+
+  @Post('guest/issue-with-receipt/:sessionId')
+  async guestIssueWithReceipt(
+    @Param('sessionId') sessionId: string,
+    @Headers() headers: Record<string, string | undefined>,
+    @Query('rt') rt: string | undefined,
+    @Body() body: unknown,
+  ) {
+    if (!(await this.billingService.verifyReceiptAccess(sessionId, headers, rt))) {
+      throw new UnauthorizedException('Comprobante no autorizado.');
+    }
+    const parsed = issueInvoiceSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+    return this.billingService.issueInvoiceForSession(sessionId, parsed.data);
   }
 
   @Post('staff/issue/:sessionId')
@@ -444,7 +643,14 @@ export class BillingController {
   }
 
   @Get('receipt/:sessionId')
-  getReceipt(@Param('sessionId') sessionId: string) {
+  async getReceipt(
+    @Param('sessionId') sessionId: string,
+    @Headers() headers: Record<string, string | undefined>,
+    @Query('rt') rt?: string,
+  ) {
+    if (!(await this.billingService.verifyReceiptAccess(sessionId, headers, rt))) {
+      throw new UnauthorizedException('Se requiere autorización o token de comprobante válido.');
+    }
     return this.billingService.getThermalReceipt80mm(sessionId);
   }
 }

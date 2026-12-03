@@ -1,7 +1,6 @@
 import type { Metadata } from 'next';
 import { Cormorant_Garamond, Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
-import { Providers } from '@/components/Providers';
 
 const serif = Cormorant_Garamond({
   subsets: ['latin'],
@@ -26,6 +25,11 @@ export const metadata: Metadata = {
   title: 'La Brasa Dorada · Cocina de Fuego & Mesa Digital',
   description:
     'Restaurante colombiano de brasa y coctelería de autor en Zona G, Bogotá. Carta QR, Salón 3D en vivo y servicio inteligente en mesa.',
+  manifest: '/manifest.webmanifest',
+  icons: {
+    icon: '/icon.svg',
+    apple: '/icon.svg',
+  },
 };
 
 export default function RootLayout({
@@ -36,7 +40,7 @@ export default function RootLayout({
   return (
     <html lang="es" className={`${serif.variable} ${sans.variable} ${mono.variable}`}>
       <body className="bg-[#FAF6F0] text-[#1C1612] antialiased selection:bg-[#A63A14]/20 selection:text-[#1C1612]">
-        <Providers>{children}</Providers>
+        {children}
       </body>
     </html>
   );

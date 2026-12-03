@@ -11,6 +11,7 @@ import {
   LogOut,
   QrCode,
   ShieldCheck,
+  Users,
   Utensils,
 } from 'lucide-react';
 import { StaffLoginGate } from '@/components/StaffLoginGate';
@@ -19,7 +20,7 @@ import { WaiterBoard } from '@/components/staff/WaiterBoard';
 import { ReceptionBoard } from '@/components/staff/ReceptionBoard';
 import { AdminDashboard } from '@/components/staff/AdminDashboard';
 
-export type ReceptionSection = 'RECEPTION' | 'QRS' | 'ADMIN' | 'GATEWAY' | 'KDS' | 'WAITER';
+export type ReceptionSection = 'RECEPTION' | 'QRS' | 'ADMIN' | 'TEAM' | 'GATEWAY' | 'KDS' | 'WAITER';
 
 function ReceptionShell({
   token,
@@ -48,6 +49,7 @@ function ReceptionShell({
     { key: 'RECEPTION', label: 'Recepción & Caja', icon: CreditCard },
     { key: 'QRS', label: 'Códigos QR (Mesas)', icon: QrCode },
     { key: 'ADMIN', label: 'Admin & Menú', icon: BarChart3 },
+    { key: 'TEAM', label: 'Equipo', icon: Users },
     { key: 'GATEWAY', label: 'Pasarela Wompi', icon: ShieldCheck },
     { key: 'KDS', label: 'Cocina KDS', icon: ChefHat },
     { key: 'WAITER', label: 'Mesero', icon: Utensils },
@@ -127,6 +129,17 @@ function ReceptionShell({
           <AdminDashboard
             embedded
             defaultTab="ANALYTICS"
+            token={token}
+            restaurantId={restaurantId}
+            branchId={branchId}
+            userName={userName}
+            logout={logout}
+          />
+        )}
+        {section === 'TEAM' && (
+          <AdminDashboard
+            embedded
+            defaultTab="TEAM"
             token={token}
             restaurantId={restaurantId}
             branchId={branchId}

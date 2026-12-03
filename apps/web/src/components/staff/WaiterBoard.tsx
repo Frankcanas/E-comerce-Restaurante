@@ -68,6 +68,7 @@ export function WaiterBoard({
     restaurantId,
     branchId,
     channel: 'waiters',
+    token,
     onFallbackPoll: loadQueue,
   });
 
@@ -151,7 +152,7 @@ export function WaiterBoard({
                 <Flame className="h-4 w-4 text-[#A63A14]" /> Servicio en Salón
               </h2>
               <p className="mt-1 text-xs text-[#6B5E53]">
-                {userName} · {connected ? '● En vivo' : 'Actualización automática cada 4s'}
+                {userName} · {connected ? '● En vivo' : '● Sincronizado'}
               </p>
             </div>
           </div>

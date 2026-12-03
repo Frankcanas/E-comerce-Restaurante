@@ -22,6 +22,8 @@ import {
   Utensils,
 } from 'lucide-react';
 import {
+  calculateColombianBillSummary,
+  calculateVoluntaryTipCop,
   CONSUMIDOR_FINAL_DOC,
   CONSUMIDOR_FINAL_NAME,
   formatCop,
@@ -31,8 +33,10 @@ import {
   type AssistanceType,
   type PaymentMethod,
   type SplitMode,
+  type TaxType,
 } from '@gastro-qr/shared';
 import {
+  ApiError,
   apiFetch,
   DEFAULT_BRANCH_ID,
   DEFAULT_RESTAURANT_ID,
@@ -120,6 +124,9 @@ interface SessionSummary {
     modifiersTotalCop: number;
     status: string;
     isComplimentary: boolean;
+    isPaid?: boolean;
+    taxType?: TaxType;
+    taxIncluded?: boolean;
     createdAt: string;
     readyAt: string | null;
     deliveredAt: string | null;
@@ -129,6 +136,14 @@ interface SessionSummary {
     estimatedRangeLabel: string;
   }>;
   serverNowIso?: string;
+  wompiConfigured?: boolean;
+  wompiEnv?: 'sandbox' | 'production';
+  receiptToken?: string;
+  desiredDocType?: string;
+  desiredCustomerDocType?: string;
+  desiredCustomerDocNumber?: string;
+  desiredCustomerName?: string;
+  desiredCustomerEmail?: string | null;
   payments: Array<{
     id: string;
     method: string;
@@ -203,6 +218,123 @@ function formatElapsedMs(diffMs: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function computeRoundProgress(
+  round: { createdAt: string; completedAt: string | null; estimatedMaxMinutes: number },
+  effectiveNowMs: number,
+) {
+  const startMs = Date.parse(round.createdAt);
+  const doneMs = round.completedAt ? Date.parse(round.completedAt) : null;
+  const elapsedMs = Math.max(0, (doneMs ?? effectiveNowMs) - startMs);
+  const remainingMin = Math.max(
+    0,
+    Math.ceil((round.estimatedMaxMinutes * 60_000 - elapsedMs) / 60_000),
+  );
+  const progressPct = Math.min(
+    100,
+    Math.max(6, Math.round((elapsedMs / Math.max(1, round.estimatedMaxMinutes * 60_000)) * 100)),
+  );
+  return { elapsedMs, remainingMin, progressPct };
+}
+
+function InvoicePreferenceForm({
+  docType,
+  setDocType,
+  customerDocType,
+  setCustomerDocType,
+  customerDocNumber,
+  setCustomerDocNumber,
+  customerName,
+  setCustomerName,
+  customerEmail,
+  setCustomerEmail,
+  fiscalSavedMsg,
+  busyAction,
+  submitLabel,
+  onSubmit,
+  compact = false,
+}: {
+  docType: 'ELECTRONIC_POS' | 'FEV';
+  setDocType: (v: 'ELECTRONIC_POS' | 'FEV') => void;
+  customerDocType: 'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE';
+  setCustomerDocType: (v: 'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE') => void;
+  customerDocNumber: string;
+  setCustomerDocNumber: (v: string) => void;
+  customerName: string;
+  setCustomerName: (v: string) => void;
+  customerEmail: string;
+  setCustomerEmail: (v: string) => void;
+  fiscalSavedMsg: string | null;
+  busyAction: boolean;
+  submitLabel: string;
+  onSubmit: (e: React.FormEvent) => void;
+  compact?: boolean;
+}) {
+  const inputBg = compact ? 'bg-white' : 'bg-[#FAF6F0]/40';
+  return (
+    <form
+      onSubmit={onSubmit}
+      className={
+        compact
+          ? 'space-y-2.5 rounded-2xl border border-[#EFE8DE] bg-[#FAF6F0] p-4 text-left text-xs'
+          : 'space-y-3 border-t border-[#EFE8DE] pt-2'
+      }
+    >
+      <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
+        <select
+          value={docType}
+          onChange={(e) => setDocType(e.target.value as 'ELECTRONIC_POS' | 'FEV')}
+          className={`rounded-xl border border-[#DDD3C5] ${inputBg} px-3 py-2`}
+        >
+          <option value="ELECTRONIC_POS">Doc. Equivalente POS</option>
+          <option value="FEV">Factura Electrónica (FEV)</option>
+        </select>
+        <select
+          value={customerDocType}
+          onChange={(e) =>
+            setCustomerDocType(
+              e.target.value as 'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE',
+            )
+          }
+          className={`rounded-xl border border-[#DDD3C5] ${inputBg} px-3 py-2`}
+        >
+          <option value="CONSUMIDOR_FINAL">Consumidor Final</option>
+          <option value="CC">Cédula (CC)</option>
+          <option value="NIT">NIT</option>
+          <option value="CE">Cédula Extranjería</option>
+          <option value="PASAPORTE">Pasaporte</option>
+        </select>
+        <input
+          value={customerDocNumber}
+          onChange={(e) => setCustomerDocNumber(e.target.value)}
+          placeholder="Cédula / NIT"
+          className={`rounded-xl border border-[#DDD3C5] ${inputBg} px-3 py-2`}
+        />
+        <input
+          value={customerName}
+          onChange={(e) => setCustomerName(e.target.value)}
+          placeholder="Nombre o Razón Social"
+          className={`rounded-xl border border-[#DDD3C5] ${inputBg} px-3 py-2`}
+        />
+      </div>
+      <input
+        type="email"
+        value={customerEmail}
+        onChange={(e) => setCustomerEmail(e.target.value)}
+        placeholder="Tu correo electrónico para enviarte la factura"
+        className={`w-full rounded-xl border border-[#DDD3C5] ${inputBg} px-3.5 py-2.5 text-xs`}
+      />
+      {fiscalSavedMsg && <p className="text-xs font-semibold text-[#3D6B35]">{fiscalSavedMsg}</p>}
+      <button
+        type="submit"
+        disabled={busyAction}
+        className="min-h-[42px] w-full touch-manipulation rounded-full bg-[#1C1612] py-2.5 text-xs font-bold text-white"
+      >
+        {submitLabel}
+      </button>
+    </form>
+  );
+}
+
 const ORDER_STEP_LABELS: Record<string, { step: number; label: string }> = {
   RECEIVED: { step: 1, label: 'Recibido en cocina' },
   PREPARING: { step: 2, label: 'Al fuego' },
@@ -229,6 +361,7 @@ export default function GuestQrPage() {
 
   const [guestAuth, setGuestAuth] = useState<{
     guestToken: string;
+    receiptToken?: string;
     sessionId: string;
     alias: string;
   } | null>(null);
@@ -236,6 +369,7 @@ export default function GuestQrPage() {
 
   const [guestAlias, setGuestAlias] = useState('');
   const [visitPinInput, setVisitPinInput] = useState('');
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
   const [checkingSession, setCheckingSession] = useState(true);
   const [pinSubmitting, setPinSubmitting] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
@@ -259,6 +393,9 @@ export default function GuestQrPage() {
   const [cart, setCart] = useState<CartState>({ version: 0, items: [], subtotalCop: 0 });
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [customizingItem, setCustomizingItem] = useState<MenuItemView | null>(null);
+  const [modalQty, setModalQty] = useState(1);
+  const [modalQtyDraft, setModalQtyDraft] = useState('1');
+  const [cartQtyDrafts, setCartQtyDrafts] = useState<Record<string, string>>({});
   const [selectedMods, setSelectedMods] = useState<
     Record<string, { optionName: string; extraPriceCop: number }>
   >({});
@@ -297,6 +434,8 @@ export default function GuestQrPage() {
   const [customerEmail, setCustomerEmail] = useState('');
   const [receiptModalOpen, setReceiptModalOpen] = useState(false);
   const [closedSessionId, setClosedSessionId] = useState<string | null>(null);
+  const [closedReceiptToken, setClosedReceiptToken] = useState<string | null>(null);
+  const [fiscalSavedMsg, setFiscalSavedMsg] = useState<string | null>(null);
 
   const showToast = useCallback((m: string) => {
     setToast(m);
@@ -312,13 +451,37 @@ export default function GuestQrPage() {
         ]);
         setCart(cartData);
         setSessionSummary(summaryData);
+        setPendingDigitalTx((prev) => {
+          if (!prev) return null;
+          const liveTx = summaryData.payments.find((p) => p.id === prev.id);
+          if (!liveTx || liveTx.status !== 'VERIFYING') return null;
+          return prev;
+        });
         if (summaryData.serverNowIso) {
           const parsedServer = Date.parse(summaryData.serverNowIso);
           if (!Number.isNaN(parsedServer)) {
             setServerClockOffsetMs(parsedServer - Date.now());
           }
         }
-      } catch {
+      } catch (err) {
+        const stored = getStoredGuestAuth(codeToken);
+        const errMessage = err instanceof ApiError ? err.message : '';
+        const wasCancelledEmpty = /eliminada|liberada/i.test(errMessage);
+        if (
+          err instanceof ApiError &&
+          err.status === 401 &&
+          stored?.sessionId &&
+          stored?.receiptToken &&
+          !wasCancelledEmpty &&
+          /cerrada|activa/i.test(errMessage)
+        ) {
+          setPendingDigitalTx(null);
+          setClosedSessionId(stored.sessionId);
+          setClosedReceiptToken(stored.receiptToken);
+        } else if (wasCancelledEmpty) {
+          setPendingDigitalTx(null);
+          showToast('Tu mesa fue liberada por recepción.');
+        }
         saveStoredGuestAuth(codeToken, null);
         setGuestAuth(null);
       }
@@ -391,15 +554,41 @@ export default function GuestQrPage() {
     }
   }, [codeToken, ensureGuestSession, loadSessionAndCart]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.sessionStorage.getItem(`gastro_pending_${codeToken}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          sessionId: string;
+          claimSecret: string;
+          message: string;
+          alias?: string;
+        };
+        if (parsed.sessionId && parsed.claimSecret) {
+          setPendingClaim({
+            sessionId: parsed.sessionId,
+            claimSecret: parsed.claimSecret,
+            message: parsed.message,
+          });
+          if (parsed.alias) setGuestAlias(parsed.alias);
+        }
+      }
+    } catch {
+      // ignorar
+    }
+  }, [codeToken]);
+
   const handleGuestPinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanAlias = guestAlias.trim();
     const cleanPin = visitPinInput.trim();
+    const pinRequired = resolved?.branch.requireSessionPin !== false;
     if (!cleanAlias) {
       setPinError('Ingresa tu nombre para identificarte en la mesa.');
       return;
     }
-    if (!/^\d{4}$/.test(cleanPin)) {
+    if (pinRequired && !/^\d{4}$/.test(cleanPin)) {
       setPinError('Ingresa el PIN de 4 dígitos entregado en tu mesa.');
       return;
     }
@@ -410,6 +599,7 @@ export default function GuestQrPage() {
       const res = await apiFetch<{
         validated: boolean;
         guestToken?: string;
+        receiptToken?: string;
         sessionId: string;
         alias?: string;
         message?: string;
@@ -417,20 +607,25 @@ export default function GuestQrPage() {
         method: 'POST',
         body: JSON.stringify({
           codeToken,
-          visitPin: cleanPin,
+          ...(cleanPin ? { visitPin: cleanPin } : {}),
           alias: cleanAlias,
-          sessionId: pendingClaim?.sessionId,
+          sessionId: selectedSessionId || pendingClaim?.sessionId || undefined,
         }),
       });
 
       if (res.validated && res.guestToken) {
         const next = {
           guestToken: res.guestToken,
+          receiptToken: res.receiptToken,
           sessionId: res.sessionId,
           alias: res.alias || cleanAlias,
         };
         saveStoredGuestAuth(codeToken, next);
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.removeItem(`gastro_pending_${codeToken}`);
+        }
         setClosedSessionId(null);
+        setClosedReceiptToken(null);
         setGuestAuth(next);
         setGuestAlias(next.alias);
         setPendingClaim(null);
@@ -460,6 +655,7 @@ export default function GuestQrPage() {
         pendingReceptionApproval?: boolean;
         requiresPin?: boolean;
         guestToken?: string;
+        receiptToken?: string;
         sessionId: string;
         claimSecret?: string;
         alias?: string;
@@ -469,12 +665,14 @@ export default function GuestQrPage() {
         body: JSON.stringify({
           codeToken,
           alias: cleanAlias,
+          sessionId: selectedSessionId || undefined,
         }),
       });
 
       if (res.validated && res.guestToken) {
         const next = {
           guestToken: res.guestToken,
+          receiptToken: res.receiptToken,
           sessionId: res.sessionId,
           alias: res.alias || cleanAlias,
         };
@@ -483,13 +681,20 @@ export default function GuestQrPage() {
         setGuestAlias(next.alias);
         await loadSessionAndCart(next.guestToken);
       } else if (res.pendingReceptionApproval && res.claimSecret) {
-        setPendingClaim({
+        const claimObj = {
           sessionId: res.sessionId,
           claimSecret: res.claimSecret,
           message:
             res.message ||
             'Solicitud enviada a Recepción. Pide el PIN de 4 dígitos al mesero o espera aprobación.',
-        });
+        };
+        setPendingClaim(claimObj);
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.setItem(
+            `gastro_pending_${codeToken}`,
+            JSON.stringify({ ...claimObj, alias: cleanAlias }),
+          );
+        }
         const refreshed = await apiFetch<typeof resolved>(`/api/sessions/resolve-qr/${codeToken}`);
         setResolved(refreshed);
       } else {
@@ -512,6 +717,7 @@ export default function GuestQrPage() {
         const res = await apiFetch<{
           validated: boolean;
           guestToken?: string;
+          receiptToken?: string;
           sessionId?: string;
           alias?: string;
         }>('/api/sessions/guest-claim-approved', {
@@ -525,10 +731,14 @@ export default function GuestQrPage() {
         if (res.validated && res.guestToken && res.sessionId) {
           const next = {
             guestToken: res.guestToken,
+            receiptToken: res.receiptToken,
             sessionId: res.sessionId,
             alias: res.alias || guestAlias.trim() || 'Invitado',
           };
           saveStoredGuestAuth(codeToken, next);
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem(`gastro_pending_${codeToken}`);
+          }
           setGuestAuth(next);
           setGuestAlias(next.alias);
           setPendingClaim(null);
@@ -557,7 +767,8 @@ export default function GuestQrPage() {
     branchId: resolved?.branch.id ?? DEFAULT_BRANCH_ID,
     channel: 'session',
     sessionId: guestAuth?.sessionId ?? null,
-    enabled: Boolean(guestAuth?.sessionId),
+    token: guestAuth?.guestToken ?? null,
+    enabled: Boolean(guestAuth?.sessionId && guestAuth?.guestToken),
     onFallbackPoll: handleFallbackPoll,
   });
 
@@ -569,13 +780,28 @@ export default function GuestQrPage() {
       showToast('¡Comanda recibida en Cocina y Barra!');
     };
     const onItemStatus = () => void loadSessionAndCart(guestAuth.guestToken);
-    const onPayment = (p: { settled?: boolean }) => {
+    const onPayment = (p: { settled?: boolean; cancelled?: boolean; receiptToken?: string }) => {
+      if (p.cancelled) {
+        setPendingDigitalTx(null);
+        saveStoredGuestAuth(codeToken, null);
+        setGuestAuth(null);
+        setSessionSummary(null);
+        setCart({ version: 0, items: [], subtotalCop: 0 });
+        void loadInitial();
+        showToast('Tu cuenta fue liberada por recepción.');
+        return;
+      }
       if (p.settled) {
         setPendingDigitalTx(null);
         setClosedSessionId(guestAuth.sessionId);
+        setClosedReceiptToken(
+          p.receiptToken || sessionSummary?.receiptToken || guestAuth.receiptToken || null,
+        );
         saveStoredGuestAuth(codeToken, null);
         setGuestAuth(null);
-        showToast('¡Cuenta liquidada! Gracias por elegir La Brasa Dorada.');
+        showToast(
+          `¡Cuenta liquidada! Gracias por elegir ${resolved?.restaurant.name || 'nuestro restaurante'}.`,
+        );
         return;
       }
       void loadSessionAndCart(guestAuth.guestToken);
@@ -588,6 +814,14 @@ export default function GuestQrPage() {
             : it,
         ),
       );
+      setCustomizingItem((prev) => {
+        if (!prev || prev.id !== p.menuItemId) return prev;
+        if (!p.isAvailable) {
+          showToast(`"${prev.name}" acaba de agotarse en cocina.`);
+          return null;
+        }
+        return { ...prev, isAvailable: p.isAvailable, stockQuantity: p.stockQuantity };
+      });
     };
 
     socket.on(SOCKET_EVENTS.CART_UPDATED, onCart);
@@ -705,6 +939,7 @@ export default function GuestQrPage() {
           status: string;
           statusMessage?: string | null;
           message?: string;
+          receiptToken?: string;
           session?: { id?: string; status?: string };
         }>('/api/payments/guest/verify-wompi', {
           method: 'POST',
@@ -715,6 +950,9 @@ export default function GuestQrPage() {
           setPendingDigitalTx(null);
           if (res.session?.status === 'CLOSED') {
             setClosedSessionId(res.session.id || activeAuth.sessionId);
+            setClosedReceiptToken(
+              res.receiptToken || sessionSummary?.receiptToken || activeAuth.receiptToken || null,
+            );
             saveStoredGuestAuth(codeToken, null);
             setGuestAuth(null);
           } else {
@@ -785,6 +1023,28 @@ export default function GuestQrPage() {
     [verifyWompiPayment],
   );
 
+  const handleCancelPendingPayment = useCallback(
+    async (txId: string) => {
+      setBusyAction(true);
+      try {
+        const activeAuth = await ensureGuestSession();
+        if (!activeAuth) return;
+        await apiFetch(`/api/payments/guest/cancel-pending/${txId}`, {
+          method: 'POST',
+          guestToken: activeAuth.guestToken,
+        });
+        setPendingDigitalTx(null);
+        await loadSessionAndCart(activeAuth.guestToken);
+        showToast('Intento de pago cancelado. Puedes elegir otro método.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'No se pudo cancelar el intento');
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [ensureGuestSession, loadSessionAndCart, showToast],
+  );
+
   const handleInitiatePayment = async () => {
     setBusyAction(true);
     try {
@@ -839,28 +1099,42 @@ export default function GuestQrPage() {
     e.preventDefault();
     setBusyAction(true);
     try {
+      const payload = {
+        docType,
+        customerDocType:
+          customerDocNumber.trim() === CONSUMIDOR_FINAL_DOC
+            ? 'CONSUMIDOR_FINAL'
+            : customerDocType === 'CONSUMIDOR_FINAL'
+              ? 'CC'
+              : customerDocType,
+        customerDocNumber,
+        customerName,
+        customerEmail,
+      };
+      if (closedSessionId && closedReceiptToken) {
+        await apiFetch(`/api/billing/guest/issue-with-receipt/${closedSessionId}`, {
+          method: 'POST',
+          receiptToken: closedReceiptToken,
+          body: JSON.stringify(payload),
+        });
+        setFiscalSavedMsg('Factura electrónica generada con tus datos.');
+        setReceiptModalOpen(true);
+        return;
+      }
       const activeAuth = await ensureGuestSession();
       if (!activeAuth) return;
-      await apiFetch('/api/billing/guest/issue', {
+      await apiFetch('/api/sessions/guest/billing-preferences', {
         method: 'POST',
         guestToken: activeAuth.guestToken,
-        body: JSON.stringify({
-          docType,
-          customerDocType:
-            customerDocNumber.trim() === CONSUMIDOR_FINAL_DOC
-              ? 'CONSUMIDOR_FINAL'
-              : customerDocType === 'CONSUMIDOR_FINAL'
-                ? 'CC'
-                : customerDocType,
-          customerDocNumber,
-          customerName,
-          customerEmail,
-        }),
+        body: JSON.stringify(payload),
       });
       await loadSessionAndCart(activeAuth.guestToken);
-      setReceiptModalOpen(true);
+      setFiscalSavedMsg(
+        'Datos fiscales guardados. Al liquidar la cuenta se emitirá tu factura automáticamente.',
+      );
+      showToast('Datos fiscales guardados para tu factura.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Error generando factura');
+      showToast(err instanceof Error ? err.message : 'Error guardando datos de factura');
     } finally {
       setBusyAction(false);
     }
@@ -876,6 +1150,63 @@ export default function GuestQrPage() {
   }, [items, selectedCategory, search, excludeAllergen]);
 
   const totalCartCount = cart.items.reduce((acc, i) => acc + i.quantity, 0);
+
+  const checkoutPreview = useMemo(() => {
+    if (!sessionSummary) {
+      return { consumptionCop: 0, tipCop: 0, totalCop: 0 };
+    }
+    let consumptionCop = sessionSummary.availableToPayCop;
+    if (splitMode === 'EQUAL' && splitParts > 1) {
+      consumptionCop = splitAmountEquallyCop(sessionSummary.availableToPayCop, splitParts)[0] ?? 0;
+    } else if (splitMode === 'PARTIAL') {
+      consumptionCop = Math.min(sessionSummary.availableToPayCop, Math.max(0, partialAmountCop || 0));
+    } else if (splitMode === 'BY_ITEMS') {
+      const selected = sessionSummary.items.filter(
+        (it) => selectedItemIds.includes(it.id) && it.status !== 'CANCELLED' && !it.isPaid,
+      );
+      if (selected.length === 0) {
+        consumptionCop = 0;
+      } else {
+        const selSummary = calculateColombianBillSummary(
+          selected.map((it) => ({
+            unitPriceCop: it.unitPriceCop,
+            modifiersTotalCop: it.modifiersTotalCop,
+            quantity: it.quantity,
+            taxType: (it.taxType || 'IMPOCONSUMO_8') as TaxType,
+            taxIncluded: it.taxIncluded ?? true,
+            isComplimentary: it.isComplimentary,
+          })),
+        );
+        const preDisc = sessionSummary.totalCop + sessionSummary.discountCop;
+        const factor = preDisc > 0 ? sessionSummary.totalCop / preDisc : 1;
+        consumptionCop = Math.min(
+          sessionSummary.availableToPayCop,
+          Math.round(selSummary.totalConsumptionCop * factor),
+        );
+      }
+    }
+
+    const baseRatio =
+      sessionSummary.totalCop > 0 ? sessionSummary.subtotalBaseCop / sessionSummary.totalCop : 0.92;
+    const proportionalBase = Math.round(consumptionCop * baseRatio);
+    const tipCop = calculateVoluntaryTipCop(proportionalBase, {
+      tipPercent: tipMode === 'CUSTOM' ? undefined : Number(tipMode),
+      customTipCop: tipMode === 'CUSTOM' ? Math.max(0, customTipCop || 0) : undefined,
+    });
+    return {
+      consumptionCop,
+      tipCop,
+      totalCop: consumptionCop + tipCop,
+    };
+  }, [
+    sessionSummary,
+    splitMode,
+    splitParts,
+    partialAmountCop,
+    selectedItemIds,
+    tipMode,
+    customTipCop,
+  ]);
 
   return (
     <main className="min-h-screen bg-[#FAF6F0] pb-28 text-[#1C1612]">
@@ -1014,9 +1345,42 @@ export default function GuestQrPage() {
               >
                 <Receipt className="h-4 w-4" /> Ver Comprobante / Tirilla 80mm
               </button>
+              {closedReceiptToken && (
+                <button
+                  type="button"
+                  onClick={() => setWantElectronicInvoice((v) => !v)}
+                  className="min-h-[42px] w-full touch-manipulation rounded-full border border-[#DDD3C5] bg-white py-2.5 text-xs font-bold text-[#1C1612]"
+                >
+                  {wantElectronicInvoice
+                    ? 'Ocultar Formulario FEV / NIT'
+                    : 'Solicitar Factura Electrónica (NIT / Correo)'}
+                </button>
+              )}
+              {wantElectronicInvoice && closedReceiptToken && (
+                <InvoicePreferenceForm
+                  compact
+                  docType={docType}
+                  setDocType={setDocType}
+                  customerDocType={customerDocType}
+                  setCustomerDocType={setCustomerDocType}
+                  customerDocNumber={customerDocNumber}
+                  setCustomerDocNumber={setCustomerDocNumber}
+                  customerName={customerName}
+                  setCustomerName={setCustomerName}
+                  customerEmail={customerEmail}
+                  setCustomerEmail={setCustomerEmail}
+                  fiscalSavedMsg={fiscalSavedMsg}
+                  busyAction={busyAction}
+                  submitLabel="Emitir Factura Personalizada"
+                  onSubmit={handleIssueInvoice}
+                />
+              )}
               <button
                 type="button"
-                onClick={() => setClosedSessionId(null)}
+                onClick={() => {
+                  setClosedSessionId(null);
+                  setClosedReceiptToken(null);
+                }}
                 className="min-h-[42px] w-full touch-manipulation rounded-full border border-[#DDD3C5] bg-[#FAF6F0] py-2.5 text-xs font-bold text-[#574B40]"
               >
                 Iniciar Nueva Visita en Mesa
@@ -1041,6 +1405,26 @@ export default function GuestQrPage() {
             </div>
 
             <form onSubmit={handleGuestPinSubmit} className="space-y-3.5">
+              {(resolved?.activeSessions?.length ?? 0) > 1 && (
+                <div>
+                  <label className="text-xs font-bold text-[#574B40]">
+                    Cuenta en la mesa (varias cuentas activas)
+                  </label>
+                  <select
+                    value={selectedSessionId}
+                    onChange={(e) => setSelectedSessionId(e.target.value)}
+                    className="mt-1 min-h-[42px] w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Detectar automáticamente según mi PIN</option>
+                    {resolved?.activeSessions?.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.sessionLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="text-xs font-bold text-[#574B40]">Tu Nombre *</label>
                 <input
@@ -1053,24 +1437,26 @@ export default function GuestQrPage() {
                 />
               </div>
 
-              <div>
-                <label className="flex items-center gap-1.5 text-xs font-bold text-[#574B40]">
-                  <KeyRound className="h-3.5 w-3.5 text-[#A63A14]" /> PIN de la Mesa (4 dígitos) *
-                </label>
-                <input
-                  required
-                  type="text"
-                  inputMode="numeric"
-                  pattern="\d{4}"
-                  maxLength={4}
-                  value={visitPinInput}
-                  onChange={(e) =>
-                    setVisitPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
-                  }
-                  placeholder="••••"
-                  className="mt-1 min-h-[48px] w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2.5 text-center font-mono text-xl font-extrabold tracking-[0.4em]"
-                />
-              </div>
+              {resolved?.branch.requireSessionPin !== false && (
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-[#574B40]">
+                    <KeyRound className="h-3.5 w-3.5 text-[#A63A14]" /> PIN de la Mesa (4 dígitos) *
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    inputMode="numeric"
+                    pattern="\d{4}"
+                    maxLength={4}
+                    value={visitPinInput}
+                    onChange={(e) =>
+                      setVisitPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                    }
+                    placeholder="••••"
+                    className="mt-1 min-h-[48px] w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2.5 text-center font-mono text-xl font-extrabold tracking-[0.4em]"
+                  />
+                </div>
+              )}
 
               {pinError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-semibold text-rose-800">
@@ -1130,27 +1516,9 @@ export default function GuestQrPage() {
                       r.status === 'READY',
                   )
                   .map((r) => {
-                    const effectiveNow = nowMs + serverClockOffsetMs;
-                    const createdMs = Date.parse(r.createdAt);
-                    const completedMs = r.completedAt ? Date.parse(r.completedAt) : null;
-                    const elapsedMs = Math.max(
-                      0,
-                      (completedMs ?? effectiveNow) - createdMs,
-                    );
-                    const remainingMin = Math.max(
-                      0,
-                      Math.ceil(
-                        (r.estimatedMaxMinutes * 60_000 - elapsedMs) / 60_000,
-                      ),
-                    );
-                    const progressPct = Math.min(
-                      100,
-                      Math.max(
-                        6,
-                        Math.round(
-                          (elapsedMs / Math.max(1, r.estimatedMaxMinutes * 60_000)) * 100,
-                        ),
-                      ),
+                    const { elapsedMs, remainingMin, progressPct } = computeRoundProgress(
+                      r,
+                      nowMs + serverClockOffsetMs,
                     );
                     const isReady = r.status === 'READY';
                     return (
@@ -1329,6 +1697,14 @@ export default function GuestQrPage() {
                         <span className="inline-flex items-center gap-1 rounded-full border border-[#EFE8DE] bg-[#FAF6F0] px-2 py-0.5 font-semibold text-[#574B40]">
                           <Clock className="h-2.5 w-2.5 text-[#A63A14]" /> {item.estimatedRangeLabel}
                         </span>
+                        {item.isAvailable &&
+                          item.stockQuantity !== null &&
+                          item.stockQuantity > 0 &&
+                          item.stockQuantity <= 5 && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 font-bold text-amber-900">
+                              ¡Últimas {item.stockQuantity}!
+                            </span>
+                          )}
                         {item.allergens.map((a) => (
                           <span
                             key={a}
@@ -1367,6 +1743,8 @@ export default function GuestQrPage() {
                               }
                             }
                             setSelectedMods(defaults);
+                            setModalQty(1);
+                            setModalQtyDraft('1');
                             setItemNotes('');
                             setCustomizingItem(item);
                           } else {
@@ -1456,23 +1834,9 @@ export default function GuestQrPage() {
                       (it) => it.orderRoundId === round.id,
                     );
                     const effectiveNow = nowMs + serverClockOffsetMs;
-                    const startMs = Date.parse(round.createdAt);
-                    const doneMs = round.completedAt ? Date.parse(round.completedAt) : null;
-                    const elapsedMs = Math.max(0, (doneMs ?? effectiveNow) - startMs);
-                    const remainingMin = Math.max(
-                      0,
-                      Math.ceil(
-                        (round.estimatedMaxMinutes * 60_000 - elapsedMs) / 60_000,
-                      ),
-                    );
-                    const progressPct = Math.min(
-                      100,
-                      Math.max(
-                        6,
-                        Math.round(
-                          (elapsedMs / Math.max(1, round.estimatedMaxMinutes * 60_000)) * 100,
-                        ),
-                      ),
+                    const { elapsedMs, remainingMin, progressPct } = computeRoundProgress(
+                      round,
+                      effectiveNow,
                     );
                     const sentTimeStr = new Date(round.createdAt).toLocaleTimeString('es-CO', {
                       hour: '2-digit',
@@ -1639,8 +2003,35 @@ export default function GuestQrPage() {
                     <span className="font-mono">{formatCop(sessionSummary.subtotalBaseCop)}</span>
                   </div>
                   {sessionSummary.discountCop > 0 && (
-                    <div className="flex justify-between font-bold text-[#3D6B35]">
-                      <span>Descuento ({sessionSummary.discountCode}):</span>
+                    <div className="flex items-center justify-between font-bold text-[#3D6B35]">
+                      <span className="flex items-center gap-2">
+                        Descuento ({sessionSummary.discountCode || 'Happy Hour'}):
+                        {sessionSummary.discountCode && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const activeAuth = await ensureGuestSession();
+                              if (!activeAuth) return;
+                              try {
+                                await apiFetch('/api/sessions/guest/coupon', {
+                                  method: 'DELETE',
+                                  guestToken: activeAuth.guestToken,
+                                });
+                                setCouponCode('');
+                                await loadSessionAndCart(activeAuth.guestToken);
+                                showToast('Cupón retirado.');
+                              } catch (err) {
+                                showToast(
+                                  err instanceof Error ? err.message : 'No se pudo quitar el cupón',
+                                );
+                              }
+                            }}
+                            className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-[#3D6B35] hover:bg-emerald-100"
+                          >
+                            Quitar
+                          </button>
+                        )}
+                      </span>
                       <span className="font-mono">-{formatCop(sessionSummary.discountCop)}</span>
                     </div>
                   )}
@@ -1749,7 +2140,7 @@ export default function GuestQrPage() {
                     <span>Abono (COP):</span>
                     <input
                       type="number"
-                      min={1000}
+                      min={Math.min(1000, sessionSummary.availableToPayCop)}
                       max={sessionSummary.availableToPayCop}
                       value={partialAmountCop}
                       onChange={(e) => setPartialAmountCop(Number(e.target.value))}
@@ -1762,30 +2153,53 @@ export default function GuestQrPage() {
                   <div className="space-y-1.5">
                     {sessionSummary.items
                       .filter((it) => it.status !== 'CANCELLED')
-                      .map((it) => (
-                        <label
-                          key={it.id}
-                          className="flex items-center justify-between rounded-xl border border-[#EFE8DE] bg-[#FAF6F0]/60 px-3 py-2 text-xs"
-                        >
-                          <span className="flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={selectedItemIds.includes(it.id)}
-                              onChange={(e) => {
-                                setSelectedItemIds((prev) =>
-                                  e.target.checked
-                                    ? [...prev, it.id]
-                                    : prev.filter((x) => x !== it.id),
-                                );
-                              }}
-                            />
-                            {it.quantity}x {it.itemName}
-                          </span>
-                          <span className="font-mono font-bold">
-                            {formatCop((it.unitPriceCop + it.modifiersTotalCop) * it.quantity)}
-                          </span>
-                        </label>
-                      ))}
+                      .map((it) => {
+                        const isMine =
+                          it.participantAlias.trim().toLowerCase() ===
+                          (guestAuth?.alias || guestAlias).trim().toLowerCase();
+                        return (
+                          <label
+                            key={it.id}
+                            className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs ${
+                              it.isPaid
+                                ? 'border-emerald-200 bg-emerald-50/50 opacity-60'
+                                : isMine
+                                  ? 'border-[#A63A14]/40 bg-[#FAF6F0]'
+                                  : 'border-[#EFE8DE] bg-[#FAF6F0]/60'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                disabled={Boolean(it.isPaid)}
+                                checked={selectedItemIds.includes(it.id)}
+                                onChange={(e) => {
+                                  setSelectedItemIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, it.id]
+                                      : prev.filter((x) => x !== it.id),
+                                  );
+                                }}
+                              />
+                              <span>
+                                {it.quantity}x {it.itemName}{' '}
+                                <span className="text-[10px] text-[#6B5E53]">
+                                  ({it.participantAlias}
+                                  {isMine ? ' · Tú' : ''})
+                                </span>
+                                {it.isPaid && (
+                                  <span className="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-[#3D6B35]">
+                                    Pagado
+                                  </span>
+                                )}
+                              </span>
+                            </span>
+                            <span className="font-mono font-bold">
+                              {formatCop((it.unitPriceCop + it.modifiersTotalCop) * it.quantity)}
+                            </span>
+                          </label>
+                        );
+                      })}
                   </div>
                 )}
 
@@ -1821,17 +2235,66 @@ export default function GuestQrPage() {
                   <p className="text-[10px] leading-relaxed text-[#92400E]">{TIP_LEGAL_NOTICE_CO}</p>
                 </div>
 
+                <div className="rounded-2xl border border-[#E5DDD2] bg-[#FAF6F0] p-3.5 text-xs space-y-1">
+                  <div className="flex justify-between text-[#6B5E53]">
+                    <span>Consumo a pagar:</span>
+                    <span className="font-mono font-bold text-[#1C1612]">
+                      {formatCop(checkoutPreview.consumptionCop)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[#6B5E53]">
+                    <span>Propina voluntaria:</span>
+                    <span className="font-mono font-bold text-[#1C1612]">
+                      {formatCop(checkoutPreview.tipCop)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t border-dashed border-[#DDD3C5] pt-1.5 text-sm font-extrabold text-[#1C1612]">
+                    <span>Total a pagar ahora:</span>
+                    <span className="font-mono text-[#A63A14]">
+                      {formatCop(checkoutPreview.totalCop)}
+                    </span>
+                  </div>
+                </div>
+
+                {payMethod.startsWith('WOMPI_') && sessionSummary.wompiConfigured === false && (
+                  <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs space-y-2 text-amber-950">
+                    <p className="font-extrabold">
+                      Pagos en línea con Wompi aún no configurados en el comercio
+                    </p>
+                    <p className="leading-relaxed">
+                      Para cobrar online (Nequi / Daviplata / PSE / Tarjeta) configura tus llaves en{' '}
+                      <Link href="/staff" className="underline font-bold">
+                        /staff → Pasarela Wompi
+                      </Link>
+                      . Mientras tanto, puedes pagar tu cuenta de{' '}
+                      <strong className="font-mono">{formatCop(checkoutPreview.totalCop)}</strong> en{' '}
+                      <strong>Efectivo</strong> o <strong>Datáfono en Mesa</strong>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setPayMethod('CASH')}
+                      className="min-h-[36px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-1.5 font-bold text-white"
+                    >
+                      Cambiar a Efectivo en Mesa
+                    </button>
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  disabled={busyAction}
+                  disabled={
+                    busyAction ||
+                    checkoutPreview.consumptionCop <= 0 ||
+                    (payMethod.startsWith('WOMPI_') && sessionSummary.wompiConfigured === false)
+                  }
                   onClick={handleInitiatePayment}
                   className="min-h-[48px] w-full touch-manipulation rounded-full bg-[#3D6B35] py-3.5 text-sm font-bold text-white shadow hover:bg-[#31572A] disabled:opacity-50"
                 >
                   {payMethod.startsWith('WOMPI_')
-                    ? 'Pagar en Línea con Wompi'
+                    ? `Pagar en Línea con Wompi · ${formatCop(checkoutPreview.totalCop)}`
                     : payMethod === 'CASH'
-                      ? 'Pedir Cuenta (Pago en Efectivo)'
-                      : 'Pedir Datáfono en Mesa'}
+                      ? `Pedir Cuenta (Efectivo) · ${formatCop(checkoutPreview.totalCop)}`
+                      : `Pedir Datáfono en Mesa · ${formatCop(checkoutPreview.totalCop)}`}
                 </button>
 
                 {pendingDigitalTx?.checkout && pendingDigitalTx.checkout.configured && (
@@ -1882,6 +2345,14 @@ export default function GuestQrPage() {
                       >
                         {wompiVerifying ? 'Verificando...' : 'Verificar Estado en Wompi'}
                       </button>
+                      <button
+                        type="button"
+                        disabled={busyAction || wompiVerifying}
+                        onClick={() => void handleCancelPendingPayment(pendingDigitalTx.id)}
+                        className="min-h-[40px] touch-manipulation rounded-full border border-rose-300 bg-white px-4 py-2 font-bold text-rose-700"
+                      >
+                        Cancelar y cambiar método
+                      </button>
                     </div>
                   </div>
                 )}
@@ -1901,31 +2372,58 @@ export default function GuestQrPage() {
                       llaves de <strong>comercios.wompi.co</strong>. Mientras tanto, puedes cobrar en{' '}
                       <strong>Efectivo</strong> o <strong>Datáfono en Mesa</strong>.
                     </p>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void handleCancelPendingPayment(pendingDigitalTx.id)}
+                      className="min-h-[38px] touch-manipulation rounded-full bg-[#1C1612] px-4 py-1.5 font-bold text-white"
+                    >
+                      Cambiar a Efectivo o Datáfono
+                    </button>
                   </div>
                 )}
 
                 {!pendingDigitalTx &&
-                  sessionSummary.payments.find((p) => p.status === 'VERIFYING') && (() => {
-                    const pendingP = sessionSummary.payments.find((p) => p.status === 'VERIFYING')!;
+                  sessionSummary.payments.find(
+                    (p) => p.status === 'VERIFYING' || p.status === 'INITIATED',
+                  ) && (() => {
+                    const pendingP = sessionSummary.payments.find(
+                      (p) => p.status === 'VERIFYING' || p.status === 'INITIATED',
+                    )!;
+                    const isDigitalPending = pendingP.status === 'VERIFYING';
                     return (
                       <div className="rounded-2xl border border-sky-200 bg-sky-50 p-4 text-xs space-y-2">
                         <p className="font-bold text-sky-950">
-                          Pago digital pendiente de validación (
-                          {formatCop(pendingP.amountCop + pendingP.tipCop)})
+                          {isDigitalPending
+                            ? 'Pago digital pendiente de validación'
+                            : `Solicitud de pago físico (${pendingP.method}) enviada al mesero`}{' '}
+                          ({formatCop(pendingP.amountCop + pendingP.tipCop)})
                         </p>
-                        <button
-                          type="button"
-                          disabled={wompiVerifying}
-                          onClick={() =>
-                            void verifyWompiPayment({
-                              transactionId: pendingP.id,
-                              reference: pendingP.providerReference ?? undefined,
-                            })
-                          }
-                          className="min-h-[40px] touch-manipulation rounded-full bg-[#3D6B35] px-4 py-2 font-bold text-white disabled:opacity-50"
-                        >
-                          {wompiVerifying ? 'Consultando Wompi...' : 'Verificar Pago en Wompi'}
-                        </button>
+                        <div className="flex flex-wrap gap-2">
+                          {isDigitalPending && (
+                            <button
+                              type="button"
+                              disabled={wompiVerifying}
+                              onClick={() =>
+                                void verifyWompiPayment({
+                                  transactionId: pendingP.id,
+                                  reference: pendingP.providerReference ?? undefined,
+                                })
+                              }
+                              className="min-h-[40px] touch-manipulation rounded-full bg-[#3D6B35] px-4 py-2 font-bold text-white disabled:opacity-50"
+                            >
+                              {wompiVerifying ? 'Consultando Wompi...' : 'Verificar Pago en Wompi'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyAction || wompiVerifying}
+                            onClick={() => void handleCancelPendingPayment(pendingP.id)}
+                            className="min-h-[40px] touch-manipulation rounded-full border border-rose-300 bg-white px-4 py-2 font-bold text-rose-700"
+                          >
+                            Cancelar y cambiar método
+                          </button>
+                        </div>
                       </div>
                     );
                   })()}
@@ -1969,60 +2467,30 @@ export default function GuestQrPage() {
                 </div>
               )}
 
+              {sessionSummary?.desiredDocType === 'FEV' && !sessionSummary?.invoices[0] && (
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-[#3D6B35]">
+                  Factura Electrónica (FEV) configurada para {sessionSummary.desiredCustomerName} (
+                  {sessionSummary.desiredCustomerDocNumber}). Se emitirá al cerrar la cuenta.
+                </div>
+              )}
+
               {wantElectronicInvoice && !sessionSummary?.invoices[0] && (
-                <form onSubmit={handleIssueInvoice} className="space-y-3 pt-2 border-t border-[#EFE8DE]">
-                  <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
-                    <select
-                      value={docType}
-                      onChange={(e) => setDocType(e.target.value as 'ELECTRONIC_POS' | 'FEV')}
-                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
-                    >
-                      <option value="ELECTRONIC_POS">Doc. Equivalente POS</option>
-                      <option value="FEV">Factura Electrónica (FEV)</option>
-                    </select>
-                    <select
-                      value={customerDocType}
-                      onChange={(e) =>
-                        setCustomerDocType(
-                          e.target.value as 'CONSUMIDOR_FINAL' | 'CC' | 'NIT' | 'CE' | 'PASAPORTE',
-                        )
-                      }
-                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
-                    >
-                      <option value="CONSUMIDOR_FINAL">Consumidor Final</option>
-                      <option value="CC">Cédula (CC)</option>
-                      <option value="NIT">NIT</option>
-                      <option value="CE">Cédula Extranjería</option>
-                      <option value="PASAPORTE">Pasaporte</option>
-                    </select>
-                    <input
-                      value={customerDocNumber}
-                      onChange={(e) => setCustomerDocNumber(e.target.value)}
-                      placeholder="Cédula / NIT"
-                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
-                    />
-                    <input
-                      value={customerName}
-                      onChange={(e) => setCustomerName(e.target.value)}
-                      placeholder="Nombre o Razón Social"
-                      className="rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3 py-2"
-                    />
-                  </div>
-                  <input
-                    type="email"
-                    value={customerEmail}
-                    onChange={(e) => setCustomerEmail(e.target.value)}
-                    placeholder="Tu correo electrónico para enviarte la factura"
-                    className="w-full rounded-xl border border-[#DDD3C5] bg-[#FAF6F0]/40 px-3.5 py-2.5 text-xs"
-                  />
-                  <button
-                    type="submit"
-                    disabled={busyAction}
-                    className="min-h-[44px] w-full touch-manipulation rounded-full bg-[#1C1612] py-2.5 text-xs font-bold text-white"
-                  >
-                    Generar y Enviar Factura
-                  </button>
-                </form>
+                <InvoicePreferenceForm
+                  docType={docType}
+                  setDocType={setDocType}
+                  customerDocType={customerDocType}
+                  setCustomerDocType={setCustomerDocType}
+                  customerDocNumber={customerDocNumber}
+                  setCustomerDocNumber={setCustomerDocNumber}
+                  customerName={customerName}
+                  setCustomerName={setCustomerName}
+                  customerEmail={customerEmail}
+                  setCustomerEmail={setCustomerEmail}
+                  fiscalSavedMsg={fiscalSavedMsg}
+                  busyAction={busyAction}
+                  submitLabel="Guardar Datos de Factura"
+                  onSubmit={handleIssueInvoice}
+                />
               )}
             </div>
           </div>
@@ -2115,6 +2583,75 @@ export default function GuestQrPage() {
                 />
               </div>
 
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div>
+                  <span className="text-xs font-bold text-[#1C1612]">Cantidad</span>
+                  {modalQty > 5 && (
+                    <p className="text-[10px] font-semibold text-[#A63A14]">
+                      Digita la cantidad deseada
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = Math.max(1, modalQty - 1);
+                      setModalQty(next);
+                      setModalQtyDraft(String(next));
+                    }}
+                    className="flex h-9 w-9 touch-manipulation items-center justify-center rounded-full border border-[#DDD3C5] bg-white"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  {modalQty > 5 ? (
+                    <input
+                      type="number"
+                      min={1}
+                      max={customizingItem.stockQuantity ?? 500}
+                      value={modalQtyDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setModalQtyDraft(raw);
+                        const parsed = parseInt(raw, 10);
+                        if (!Number.isNaN(parsed) && parsed >= 1) {
+                          const maxAllowed = customizingItem.stockQuantity ?? 500;
+                          setModalQty(Math.min(maxAllowed, parsed));
+                        }
+                      }}
+                      onBlur={() => {
+                        const maxAllowed = customizingItem.stockQuantity ?? 500;
+                        const parsed = parseInt(modalQtyDraft, 10);
+                        const next =
+                          Number.isNaN(parsed) || parsed < 1 ? 1 : Math.min(maxAllowed, parsed);
+                        setModalQty(next);
+                        setModalQtyDraft(String(next));
+                      }}
+                      className="h-9 w-20 rounded-xl border border-[#A63A14] bg-white px-2 text-center font-mono text-sm font-bold text-[#1C1612]"
+                    />
+                  ) : (
+                    <span className="min-w-[24px] text-center font-mono text-sm font-bold">
+                      {modalQty}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      modalQty >= (customizingItem.stockQuantity ?? 500)
+                    }
+                    onClick={() => {
+                      const maxAllowed = customizingItem.stockQuantity ?? 500;
+                      const next = Math.min(maxAllowed, modalQty + 1);
+                      setModalQty(next);
+                      setModalQtyDraft(String(next));
+                    }}
+                    className="flex h-9 w-9 touch-manipulation items-center justify-center rounded-full border border-[#DDD3C5] bg-white disabled:opacity-40"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
               <div className="flex gap-2.5 pt-2">
                 <button
                   type="button"
@@ -2134,7 +2671,7 @@ export default function GuestQrPage() {
                     void mutateCart({
                       action: 'ADD',
                       menuItemId: customizingItem.id,
-                      quantity: 1,
+                      quantity: modalQty,
                       modifiers: modsArray,
                       notes: itemNotes || undefined,
                     });
@@ -2142,7 +2679,12 @@ export default function GuestQrPage() {
                   }}
                   className="min-h-[44px] flex-1 touch-manipulation rounded-full bg-[#A63A14] py-2.5 text-xs font-bold text-white"
                 >
-                  Agregar a la Ronda
+                  Agregar ·{' '}
+                  {formatCop(
+                    (customizingItem.priceCop +
+                      Object.values(selectedMods).reduce((acc, m) => acc + m.extraPriceCop, 0)) *
+                      modalQty,
+                  )}
                 </button>
               </div>
             </div>
@@ -2187,7 +2729,16 @@ export default function GuestQrPage() {
                   Aún no han agregado platos a esta ronda.
                 </p>
               ) : (
-                cart.items.map((it) => (
+                cart.items.map((it) => {
+                  const catalogItem = items.find((m) => m.id === it.menuItemId);
+                  const totalQtyForDish = cart.items
+                    .filter((c) => c.menuItemId === it.menuItemId)
+                    .reduce((acc, c) => acc + c.quantity, 0);
+                  const reachedStock =
+                    catalogItem?.stockQuantity !== null &&
+                    catalogItem?.stockQuantity !== undefined &&
+                    totalQtyForDish >= catalogItem.stockQuantity;
+                  return (
                   <div
                     key={it.cartItemId}
                     className="rounded-2xl border border-[#E8DFD3] bg-white p-3.5 text-xs shadow-xs"
@@ -2195,6 +2746,9 @@ export default function GuestQrPage() {
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <p className="font-bold text-[#1C1612]">{it.itemName}</p>
+                        <p className="text-[10px] font-semibold text-[#A63A14]">
+                          Por: {it.participantAlias}
+                        </p>
                         {it.modifiers.length > 0 && (
                           <p className="text-[11px] text-[#6B5E53]">
                             {it.modifiers.map((m) => m.optionName).join(', ')}
@@ -2209,28 +2763,125 @@ export default function GuestQrPage() {
                     <div className="mt-2.5 flex items-center justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() =>
-                          mutateCart({
+                        disabled={busyAction}
+                        onClick={() => {
+                          const nextQty = it.quantity - 1;
+                          setCartQtyDrafts((prev) => {
+                            const copy = { ...prev };
+                            delete copy[it.cartItemId];
+                            return copy;
+                          });
+                          void mutateCart({
                             action: 'UPDATE_QTY',
                             cartItemId: it.cartItemId,
-                            quantity: it.quantity - 1,
-                          })
-                        }
-                        className="min-h-[36px] min-w-[36px] touch-manipulation rounded-full border border-[#E5DDD2] bg-[#FAF6F0] flex items-center justify-center"
+                            quantity: nextQty,
+                          });
+                        }}
+                        className="min-h-[36px] min-w-[36px] touch-manipulation rounded-full border border-[#E5DDD2] bg-[#FAF6F0] flex items-center justify-center disabled:opacity-40"
                       >
                         <Minus className="h-3.5 w-3.5" />
                       </button>
-                      <span className="font-mono text-sm font-bold">{it.quantity}</span>
+                      {it.quantity > 5 ? (
+                        (() => {
+                          const otherQtyForDish = totalQtyForDish - it.quantity;
+                          const maxAllowed =
+                            catalogItem?.stockQuantity !== null &&
+                            catalogItem?.stockQuantity !== undefined
+                              ? Math.max(1, catalogItem.stockQuantity - otherQtyForDish)
+                              : 500;
+                          const draftVal = cartQtyDrafts[it.cartItemId] ?? String(it.quantity);
+                          const parsedDraft = parseInt(draftVal, 10);
+                          const draftDirty =
+                            !Number.isNaN(parsedDraft) &&
+                            parsedDraft >= 1 &&
+                            Math.min(maxAllowed, parsedDraft) !== it.quantity;
+
+                          const commitDraft = () => {
+                            const parsed = parseInt(draftVal, 10);
+                            if (Number.isNaN(parsed) || parsed < 1) {
+                              setCartQtyDrafts((prev) => {
+                                const copy = { ...prev };
+                                delete copy[it.cartItemId];
+                                return copy;
+                              });
+                              return;
+                            }
+                            const clamped = Math.min(maxAllowed, parsed);
+                            if (parsed > maxAllowed) {
+                              showToast(`Máximo permitido: ${maxAllowed} unidades.`);
+                            }
+                            setCartQtyDrafts((prev) => {
+                              const copy = { ...prev };
+                              delete copy[it.cartItemId];
+                              return copy;
+                            });
+                            if (clamped !== it.quantity) {
+                              void mutateCart({
+                                action: 'UPDATE_QTY',
+                                cartItemId: it.cartItemId,
+                                quantity: clamped,
+                              });
+                            }
+                          };
+
+                          return (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                min={1}
+                                max={maxAllowed}
+                                aria-label={`Cantidad para ${it.itemName}`}
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setCartQtyDrafts((prev) => ({
+                                    ...prev,
+                                    [it.cartItemId]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitDraft();
+                                  }
+                                }}
+                                onBlur={commitDraft}
+                                className="h-9 w-16 rounded-xl border border-[#A63A14] bg-white px-2 text-center font-mono text-sm font-bold text-[#1C1612]"
+                              />
+                              {draftDirty && (
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={commitDraft}
+                                  className="h-9 rounded-xl bg-[#3D6B35] px-2.5 text-[11px] font-bold text-white"
+                                >
+                                  OK
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <span className="min-w-[22px] text-center font-mono text-sm font-bold">
+                          {it.quantity}
+                        </span>
+                      )}
                       <button
                         type="button"
-                        onClick={() =>
-                          mutateCart({
+                        disabled={busyAction || reachedStock || it.quantity >= 500}
+                        onClick={() => {
+                          setCartQtyDrafts((prev) => {
+                            const copy = { ...prev };
+                            delete copy[it.cartItemId];
+                            return copy;
+                          });
+                          void mutateCart({
                             action: 'UPDATE_QTY',
                             cartItemId: it.cartItemId,
                             quantity: it.quantity + 1,
-                          })
-                        }
-                        className="min-h-[36px] min-w-[36px] touch-manipulation rounded-full border border-[#E5DDD2] bg-[#FAF6F0] flex items-center justify-center"
+                          });
+                        }}
+                        className="min-h-[36px] min-w-[36px] touch-manipulation rounded-full border border-[#E5DDD2] bg-[#FAF6F0] flex items-center justify-center disabled:opacity-40"
                       >
                         <Plus className="h-3.5 w-3.5" />
                       </button>
@@ -2248,14 +2899,27 @@ export default function GuestQrPage() {
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
 
             <div className="border-t border-[#E5DDD2] pt-4 space-y-3">
-              <div className="flex justify-between text-base font-extrabold">
+              <div className="flex items-center justify-between text-base font-extrabold">
                 <span className="font-display">Subtotal Ronda</span>
-                <span className="font-mono text-[#A63A14]">{formatCop(cart.subtotalCop)}</span>
+                <div className="flex items-center gap-3">
+                  {cart.items.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void mutateCart({ action: 'CLEAR' })}
+                      className="text-[11px] font-bold text-rose-700 underline hover:text-rose-900"
+                    >
+                      Vaciar
+                    </button>
+                  )}
+                  <span className="font-mono text-[#A63A14]">{formatCop(cart.subtotalCop)}</span>
+                </div>
               </div>
               <button
                 type="button"
@@ -2273,6 +2937,10 @@ export default function GuestQrPage() {
       {receiptModalOpen && (guestAuth || closedSessionId) && (
         <ThermalReceiptModal
           sessionId={guestAuth?.sessionId || closedSessionId!}
+          guestToken={guestAuth?.guestToken ?? null}
+          receiptToken={
+            closedReceiptToken || sessionSummary?.receiptToken || guestAuth?.receiptToken || null
+          }
           onClose={() => setReceiptModalOpen(false)}
         />
       )}

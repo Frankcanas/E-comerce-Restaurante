@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import QRCode from 'qrcode';
@@ -11,14 +11,44 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.module';
 import { AuditService } from '../audit/audit.module';
+import { generateFourDigitPin } from '../../common/crypto.util';
 
 @Injectable()
-export class TablesService {
+export class TablesService implements OnModuleInit, OnModuleDestroy {
+  private reservationSyncTimer: NodeJS.Timeout | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
     private readonly audit: AuditService,
   ) {}
+
+  onModuleInit() {
+    this.reservationSyncTimer = setInterval(() => {
+      void this.syncAllBranchesReservationWindows();
+    }, 60_000);
+    this.reservationSyncTimer.unref();
+  }
+
+  onModuleDestroy() {
+    if (this.reservationSyncTimer) {
+      clearInterval(this.reservationSyncTimer);
+      this.reservationSyncTimer = null;
+    }
+  }
+
+  private async syncAllBranchesReservationWindows() {
+    try {
+      const branches = await this.prisma.branch.findMany({
+        select: { id: true, restaurantId: true },
+      });
+      for (const b of branches) {
+        await this.syncReservationWindows(b.restaurantId, b.id);
+      }
+    } catch {
+      // Silencioso durante apagado o pruebas
+    }
+  }
 
   /**
    * Expira reservas vencidas (no-show) y activa reservas próximas automáticamente al consultar salón.
@@ -38,10 +68,18 @@ export class TablesService {
         where: { id: res.id },
         data: { status: 'NO_SHOW' },
       });
-      await this.prisma.table.updateMany({
+      const released = await this.prisma.table.updateMany({
         where: { id: res.tableId, status: 'RESERVED' },
         data: { status: 'AVAILABLE' },
       });
+      if (released.count > 0) {
+        this.realtime.emitTableStatus(restaurantId, branchId, {
+          tableId: res.tableId,
+          status: 'AVAILABLE',
+          publicColor: 'GREEN',
+          publicLabel: 'Libre',
+        });
+      }
     }
 
     // 2. Bloquear mesas disponibles que entran en ventana de reserva
@@ -55,10 +93,18 @@ export class TablesService {
       },
     });
     for (const res of upcoming) {
-      await this.prisma.table.updateMany({
+      const reserved = await this.prisma.table.updateMany({
         where: { id: res.tableId, status: 'AVAILABLE' },
         data: { status: 'RESERVED' },
       });
+      if (reserved.count > 0) {
+        this.realtime.emitTableStatus(restaurantId, branchId, {
+          tableId: res.tableId,
+          status: 'RESERVED',
+          publicColor: 'YELLOW',
+          publicLabel: 'Reservada',
+        });
+      }
     }
   }
 
@@ -70,6 +116,14 @@ export class TablesService {
         sessions: {
           where: { status: { in: ['OPEN', 'PAYMENT_PENDING'] } },
           orderBy: { openedAt: 'desc' },
+          include: {
+            _count: {
+              select: {
+                items: { where: { status: { not: 'CANCELLED' } } },
+                payments: { where: { status: 'APPROVED' } },
+              },
+            },
+          },
         },
         reservations: {
           where: { status: 'CONFIRMED' },
@@ -518,7 +572,7 @@ export class TablesService {
     }
 
     // CHECK_IN abre sesión en la mesa
-    const visitPin = String(Math.floor(1000 + Math.random() * 9000));
+    const visitPin = generateFourDigitPin();
     const [updatedRes, session] = await this.prisma.$transaction([
       this.prisma.reservation.update({
         where: { id: reservation.id },

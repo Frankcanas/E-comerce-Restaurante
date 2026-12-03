@@ -41,9 +41,6 @@ export function getWsUrl(): string {
   return envUrl;
 }
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-export const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:4000';
-
 export const DEFAULT_RESTAURANT_ID = 'rest_brasa_dorada';
 export const DEFAULT_BRANCH_ID = 'branch_zona_g';
 
@@ -59,7 +56,11 @@ export class ApiError extends Error {
 
 export async function apiFetch<T>(
   path: string,
-  options?: RequestInit & { staffToken?: string | null; guestToken?: string | null },
+  options?: RequestInit & {
+    staffToken?: string | null;
+    guestToken?: string | null;
+    receiptToken?: string | null;
+  },
 ): Promise<T> {
   const headers = new Headers(options?.headers);
   if (!headers.has('Content-Type') && options?.body) {
@@ -70,6 +71,9 @@ export async function apiFetch<T>(
   }
   if (options?.guestToken) {
     headers.set('x-guest-session', options.guestToken);
+  }
+  if (options?.receiptToken) {
+    headers.set('x-receipt-token', options.receiptToken);
   }
 
   const res = await fetch(`${getApiUrl()}${path}`, {
@@ -87,12 +91,28 @@ export async function apiFetch<T>(
   }
 
   if (!res.ok) {
+    const zodFieldMsgs =
+      typeof json === 'object' && json?.fieldErrors
+        ? Object.entries(json.fieldErrors as Record<string, string[] | undefined>)
+            .flatMap(([k, arr]) => (Array.isArray(arr) ? arr.map((m) => `${k}: ${m}`) : []))
+            .filter(Boolean)
+        : [];
+    const zodFormMsgs =
+      typeof json === 'object' && Array.isArray(json?.formErrors)
+        ? (json.formErrors as string[]).filter(Boolean)
+        : [];
     const msg =
       (typeof json === 'object' && json?.message
         ? Array.isArray(json.message)
           ? json.message.join(', ')
           : String(json.message)
-        : null) || `Error HTTP ${res.status}`;
+        : zodFieldMsgs.length > 0 || zodFormMsgs.length > 0
+          ? [...zodFormMsgs, ...zodFieldMsgs].join(', ')
+          : null) || `Error HTTP ${res.status}`;
+    if (res.status === 401 && options?.staffToken && typeof window !== 'undefined') {
+      saveStoredStaffAuth(null);
+      window.dispatchEvent(new CustomEvent('gastro:staff-unauthorized', { detail: msg }));
+    }
     throw new ApiError(msg, res.status, json);
   }
 
@@ -108,12 +128,32 @@ export interface StaffUser {
   email: string;
 }
 
+export function isJwtExpired(token: string): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return true;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = JSON.parse(atob(base64)) as { exp?: number };
+    if (typeof json.exp === 'number' && json.exp * 1000 <= Date.now()) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function getStoredStaffAuth(): { token: string; user: StaffUser } | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem('gastro_staff_auth');
     if (!raw) return null;
-    return JSON.parse(raw) as { token: string; user: StaffUser };
+    const parsed = JSON.parse(raw) as { token: string; user: StaffUser };
+    if (!parsed?.token || isJwtExpired(parsed.token)) {
+      window.localStorage.removeItem('gastro_staff_auth');
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -130,6 +170,7 @@ export function saveStoredStaffAuth(auth: { token: string; user: StaffUser } | n
 
 export function getStoredGuestAuth(codeToken: string): {
   guestToken: string;
+  receiptToken?: string;
   sessionId: string;
   alias: string;
 } | null {
@@ -144,7 +185,7 @@ export function getStoredGuestAuth(codeToken: string): {
 
 export function saveStoredGuestAuth(
   codeToken: string,
-  data: { guestToken: string; sessionId: string; alias: string } | null,
+  data: { guestToken: string; receiptToken?: string; sessionId: string; alias: string } | null,
 ) {
   if (typeof window === 'undefined') return;
   if (!data) {
